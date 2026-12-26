@@ -41,7 +41,7 @@ def show_trace(ref: str) -> None:
 def main() -> int:
     p = argparse.ArgumentParser(description="멀티 에이전트 리서치 리포트 생성기")
     p.add_argument("question", nargs="?")
-    p.add_argument("--version", default="v2", choices=["v1", "v2", "v3", "v3_1"])
+    p.add_argument("--version", default="v2", choices=["v1", "v2", "v3", "v3_1", "v4"])
     p.add_argument("--show-trace", metavar="RUN_ID")
     args = p.parse_args()
 

@@ -208,3 +208,19 @@ def test_v3_1_caps_checklist_and_routes_points():
     assert len(state["must_cover"]) == 3  # 하위 질문 수와 같다
     # sub_question_index 4는 범위를 벗어나므로 마지막 하위 질문으로 간다
     assert "포인트3" in state["must_cover"][2]
+
+
+def test_v4_uses_basic_search_tool_and_v3_1_keeps_dynamic():
+    for ver, expected in (("v4", "web_search_20250305"), ("v3_1", "web_search_20260318")):
+        client = fake_client([True])
+        llm.set_client(client)
+        run("질문", version=ver)
+        tools = [c["tools"][0]["type"] for c in client.beta.messages.calls if c.get("tools")]
+        assert tools and set(tools) == {expected}
+
+
+def test_failed_notes_heuristic():
+    from eval.evaluators import failed_notes
+    notes = [{"summary": "웹 검색 도구의 사용 한도가 초과되어 자료를 찾지 못했습니다."},
+             {"summary": "CCS는 포집·수송·저장 단계로 나뉩니다. 일부 수치는 자료에서 확인되지 않음."}]
+    assert failed_notes(notes) == 1

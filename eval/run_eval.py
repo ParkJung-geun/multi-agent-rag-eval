@@ -18,15 +18,16 @@ load_dotenv()
 
 from app.graph import run  # noqa: E402
 from app.nodes import format_notes  # noqa: E402
-from eval.evaluators import citation_metrics, judge  # noqa: E402
+from eval.evaluators import citation_metrics, failed_notes, judge  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 DATASET = ROOT / "eval" / "dataset.jsonl"
 REPORTS = ROOT / "reports"
 
 QUALITY = ["coverage", "faithfulness", "citation_rate", "critic_pass_at_1", "critic_final_pass", "critic_avg"]
-OPS = ["latency_s", "total_tokens", "cost_usd", "revisions", "invalid_citations"]
-LOWER_IS_BETTER = {"latency_s", "total_tokens", "cost_usd", "total_cost_usd", "revisions", "invalid_citations"}
+OPS = ["latency_s", "total_tokens", "cost_usd", "revisions", "invalid_citations", "failed_notes"]
+LOWER_IS_BETTER = {"latency_s", "total_tokens", "cost_usd", "total_cost_usd", "revisions", "invalid_citations",
+                   "failed_notes"}
 
 
 def load_dataset(limit: int | None = None) -> list[dict]:
@@ -61,6 +62,8 @@ def evaluate_item(item: dict, version: str) -> dict:
         "cost_usd": summary["cost_usd"],
         "web_searches": summary["web_searches"],
         "n_sources": len(state.get("sources", [])),
+        "failed_notes": failed_notes(state.get("notes", [])),
+        "n_notes": len(state.get("notes", [])),
         "judge_cost_usd": round(sum(u.get("cost_usd", 0) for u in judge_usage), 5),
         "missed_points": j.get("missed_points", []),
         "unsupported_examples": j.get("unsupported_examples", []),
@@ -153,7 +156,7 @@ def compare(*versions: str) -> Path:
 
 def main() -> int:
     p = argparse.ArgumentParser()
-    p.add_argument("--version", choices=["v1", "v2", "v3", "v3_1"])
+    p.add_argument("--version", choices=["v1", "v2", "v3", "v3_1", "v4"])
     p.add_argument("--compare", nargs="+", metavar="VERSION")
     p.add_argument("--limit", type=int)
     p.add_argument("--workers", type=int, default=3)

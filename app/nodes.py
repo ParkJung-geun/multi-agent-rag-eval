@@ -79,12 +79,13 @@ def planner(state: ResearchState) -> dict:
 
 
 # ---------- Researcher ----------
-def _web_search_tool() -> dict:
-    return {"type": "web_search_20260318", "name": "web_search",
+def _web_search_tool(tool_type: str = "web_search_20260318") -> dict:
+    return {"type": tool_type, "name": "web_search",
             "max_uses": config.MAX_SEARCHES_PER_QUESTION}
 
 
-def _research_one(system: str, question: str, sub_q: str, points: list[str] | None = None):
+def _research_one(system: str, question: str, sub_q: str, points: list[str] | None = None,
+                  tool_type: str = "web_search_20260318"):
     focus = ""
     if points:
         focus = ("꼭 확인할 포인트 (각 포인트마다 근거를 찾으세요):\n"
@@ -94,7 +95,7 @@ def _research_one(system: str, question: str, sub_q: str, points: list[str] | No
         [{"role": "user", "content": f"원래 질문: {question}\n하위 질문: {sub_q}\n\n{focus}"
                                      "웹에서 자료를 찾아 요약하세요. 요약은 핵심 사실 위주로 250단어 이내로 쓰세요.\n"
                                      "web_search 도구 입력은 반드시 {\"query\": \"검색어\"} 형태로만 보내세요."}],
-        tools=[_web_search_tool()],
+        tools=[_web_search_tool(tool_type)],
     )
     found: list[tuple[str, str]] = []
     for b in blocks:
@@ -120,7 +121,9 @@ def researcher(state: ResearchState) -> dict:
     with ThreadPoolExecutor(max_workers=min(4, len(plan) or 1)) as pool:
         # 스레드에서도 같은 트레이스에 기록되도록 컨텍스트를 복사한다
         must = state.get("must_cover") or [[] for _ in plan]
-        futures = [pool.submit(contextvars.copy_context().run, _research_one, system, state["question"], q, pts)
+        tool_type = version(state).search_tool
+        futures = [pool.submit(contextvars.copy_context().run, _research_one, system, state["question"], q, pts,
+                               tool_type)
                    for q, pts in zip(plan, must)]
         results = [f.result() for f in futures]
 

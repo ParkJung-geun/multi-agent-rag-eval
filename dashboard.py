@@ -56,8 +56,8 @@ with tab_run:
     has_key = bool(os.getenv("ANTHROPIC_API_KEY"))
     with st.form("run"):
         q = st.text_input("질문", value="소형 언어모델(SLM)이 온디바이스 AI에서 주목받는 이유와 한계는 무엇인가?")
-        version = st.radio("파이프라인 버전", ["v3_1", "v3", "v2", "v1"], horizontal=True,
-                           help="v1: 기준선, Critic 루프 없음 / v2: 인용·근거 규칙 + Critic 수정 / v3: v2 + 꼭 다룰 포인트 체크리스트 / v3_1: 체크리스트 중요도 순 6~8개")
+        version = st.radio("파이프라인 버전", ["v4", "v3_1", "v3", "v2", "v1"], horizontal=True,
+                           help="v1: 기준선, Critic 루프 없음 / v2: 인용·근거 규칙 + Critic 수정 / v3: v2 + 꼭 다룰 포인트 체크리스트 / v3_1: 체크리스트 중요도 순 6~8개 / v4: v3_1 + 기본 검색 도구")
         submitted = st.form_submit_button("실행", type="primary", disabled=not has_key)
     if not has_key:
         st.info("ANTHROPIC_API_KEY가 없어 실행은 꺼져 있습니다. 저장된 결과는 아래에서 볼 수 있습니다.")
@@ -137,7 +137,7 @@ def load_eval(v: str) -> pd.DataFrame | None:
 
 
 with tab_eval:
-    data = {v: d for v in ("v1", "v2", "v3", "v3_1") if (d := load_eval(v)) is not None}
+    data = {v: d for v in ("v1", "v2", "v3", "v3_1", "v4") if (d := load_eval(v)) is not None}
     if "v1" not in data or len(data) < 2:
         st.info("reports/eval_v1.jsonl과 비교할 버전 결과가 필요합니다. `python -m eval.run_eval --version v1` 등으로 생성하세요.")
     else:
@@ -150,7 +150,7 @@ with tab_eval:
             col.metric(f"{k} ({latest})", f"{means.loc[k, latest]:.2f}", f"{means.loc[k, latest] - means.loc[k, 'v1']:+.2f} vs v1")
         long = means.reset_index(names="metric").melt("metric", var_name="version", value_name="score")
         st.markdown(f"#### 품질 지표 평균 ({' / '.join(f'{v} {len(d)}문항' for v, d in data.items())})")
-        palette = {"v1": "#9aa5b1", "v2": "#93c5fd", "v3": "#60a5fa", "v3_1": "#2563eb"}
+        palette = {"v1": "#9aa5b1", "v2": "#bfdbfe", "v3": "#93c5fd", "v3_1": "#60a5fa", "v4": "#1d4ed8"}
         st.altair_chart(alt.Chart(long).mark_bar().encode(
             x=alt.X("metric:N", title=None, sort=quality), xOffset="version:N",
             y=alt.Y("score:Q", scale=alt.Scale(domain=[0, 1]), title="점수 (0~1)"),
@@ -160,7 +160,12 @@ with tab_eval:
         st.caption("참고(버전 간 비교 제외 — Critic 프롬프트가 버전마다 다름): Critic 첫 통과율 "
                    + " / ".join(f"{v} {d['critic_pass_at_1'].mean():.2f}" for v, d in data.items()))
         st.markdown("#### 운영 지표 (LLMOps)")
-        ops = ["latency_s", "total_tokens", "cost_usd", "revisions", "invalid_citations"]
+        ops = ["latency_s", "total_tokens", "cost_usd", "revisions", "invalid_citations", "failed_notes"]
+        for d in data.values():
+            if "failed_notes" not in d:  # v4 이전 결과는 저장된 상태에서 다시 센다
+                from eval.evaluators import failed_notes as _fn
+                d["failed_notes"] = [_fn(json.loads((ROOT / "traces" / f"{rid}.state.json").read_text(encoding="utf-8")).get("notes", []))
+                                     for rid in d["run_id"]]
         opsdf = pd.DataFrame({f"{v} 평균": d[ops].mean() for v, d in data.items()}).round(4)
         opsdf.loc["cost_usd 합계"] = [round(d["cost_usd"].sum(), 4) for d in data.values()]
         st.dataframe(opsdf.rename_axis("지표").reset_index(), hide_index=True, width="stretch")
@@ -219,6 +224,7 @@ digraph G {
             {"버전": "v2", "프롬프트": "측면 점검·문단별 인용·근거 없는 주장 금지", "Critic 루프": "최대 1회 수정"},
             {"버전": "v3", "프롬프트": "v2 + 꼭 다룰 포인트 체크리스트 공유, 1300단어", "Critic 루프": "최대 1회 (누락 포인트 우선)"},
             {"버전": "v3_1", "프롬프트": "체크리스트 중요도 순 6~8개, 포인트 중심 섹션", "Critic 루프": "최대 1회 (누락 포인트 우선)"},
+            {"버전": "v4", "프롬프트": "v3_1과 같음, 검색 도구만 web_search_20250305", "Critic 루프": "최대 1회 (누락 포인트 우선)"},
         ]), hide_index=True, width="stretch")
         st.markdown("#### 단가 (1M 토큰당)")
         st.dataframe(pd.DataFrame([{"모델": m, "input $": p[0], "output $": p[1]} for m, p in config.PRICES.items()]),

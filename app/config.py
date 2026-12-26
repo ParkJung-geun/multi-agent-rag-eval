@@ -41,6 +41,8 @@ class PipelineVersion:
     checklist: bool = False  # Planner가 '꼭 다룰 포인트'를 만들고 Researcher·Writer·Critic이 공유
     report_words: int = 900
     ranked_checklist: bool = False  # v3.1: 체크리스트를 중요도 순 최대 8개로 제한
+    # web_search_20260318은 동적 필터링(코드 실행 안에서 검색)을 쓴다. v4는 코드 실행이 없는 기본 도구를 쓴다.
+    search_tool: str = "web_search_20260318"
 
 
 VERSIONS = {
@@ -49,6 +51,8 @@ VERSIONS = {
     "v3": PipelineVersion("v3", critic_loop=True, max_revisions=1, checklist=True, report_words=1300),
     "v3_1": PipelineVersion("v3_1", critic_loop=True, max_revisions=1, checklist=True, report_words=1300,
                             ranked_checklist=True),
+    "v4": PipelineVersion("v4", critic_loop=True, max_revisions=1, checklist=True, report_words=1300,
+                          ranked_checklist=True, search_tool="web_search_20250305"),
 }
 MAX_KEY_POINTS = 8
 

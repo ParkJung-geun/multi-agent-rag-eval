@@ -90,3 +90,11 @@ def judge(question: str, key_points: list[str], notes: str, report: str) -> tupl
         "missed_points": [k.point for k in j.key_points if not k.covered],
         "unsupported_examples": j.unsupported_examples,
     }, usage
+
+
+FAILURE_MARKERS = ("한도", "찾지 못했")  # 일부 내용만 "확인되지 않음"이라고 쓴 정상 노트는 세지 않는다
+
+
+def failed_notes(notes: list[dict]) -> int:
+    """Researcher가 '검색 실패'라고 쓴 노트 수 (규칙 기반 휴리스틱: 요약 첫 200자에 실패 표현이 있으면 실패로 본다)."""
+    return sum(1 for n in notes if any(m in n.get("summary", "")[:200] for m in FAILURE_MARKERS))
