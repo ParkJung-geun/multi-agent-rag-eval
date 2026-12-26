@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>도로교통 AI 상담</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--line:#e3e6ea;--text:#1c2330;--sub:#667085;--accent:#2457d6;--ok:#157f3b;--bad:#b42318}
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.6 -apple-system,"Apple SD Gothic Neo",sans-serif;background:var(--bg);color:var(--text)}
+header{background:var(--card);border-bottom:1px solid var(--line);padding:14px 20px}
+header b{font-size:18px}header span{color:var(--sub);font-size:13px;margin-left:8px}
+nav{display:flex;gap:4px;margin-top:10px;flex-wrap:wrap}
+nav button{border:0;background:none;padding:8px 12px;border-radius:8px;cursor:pointer;font:inherit;color:var(--sub)}
+nav button[aria-selected=true]{background:#e8eefc;color:var(--accent);font-weight:600}
+main{max-width:980px;margin:0 auto;padding:20px}
+section{display:none}section.on{display:block}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px;margin-bottom:12px}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+textarea,select{font:inherit;border:1px solid var(--line);border-radius:8px;padding:8px 10px;background:#fff}
+textarea{width:100%;min-height:64px;resize:vertical}
+.send{background:var(--accent);color:#fff;border:0;border-radius:8px;padding:8px 18px;font:inherit;cursor:pointer}
+.send:disabled{opacity:.5;cursor:wait}
+.chip{border:1px solid var(--line);background:#fff;border-radius:999px;padding:4px 12px;cursor:pointer;font-size:13px}
+.me{background:#e8eefc;margin-left:15%}
+.answer{white-space:pre-wrap;overflow-wrap:anywhere}
+.meta{color:var(--sub);font-size:12px}
+.badge{display:inline-block;border-radius:6px;padding:1px 8px;font-size:12px;font-weight:600}
+.ok{background:#e3f4e8;color:var(--ok)}.bad{background:#fdecea;color:var(--bad)}.info{background:#eef1f5;color:var(--sub)}
+details{margin-top:8px}summary{cursor:pointer;color:var(--accent);font-size:13px}
+table{border-collapse:collapse;width:100%;font-size:13px;margin-top:6px}
+th,td{border-bottom:1px solid var(--line);padding:5px 8px;text-align:left;vertical-align:top}
+.wrap{overflow-x:auto}
+.grid{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(260px,1fr))}
+.grade{margin-left:auto}input[type=password]{font:inherit;border:1px solid var(--line);border-radius:8px;padding:7px 10px;width:150px}
+main.wide{max-width:1280px}
+.bar{height:8px;background:var(--accent);border-radius:4px;min-width:2px}
+</style>
+</head>
+<body>
+<header>
+  <b>도로교통 AI 상담</b><span>문서 RAG · 다중 LLM · 멀티 에이전트 교차 검증 · 등급별 문서 접근</span>
+</header>
+<main class="wide">
+  <div class="card">
+    <div class="row">
+      사용자 등급 <select id="grade"></select>
+      <input type="password" id="code" placeholder="접근 코드" autocomplete="off" hidden>
+      <button class="chip" id="apply" hidden>확인</button>
+      <span class="meta" id="gradeState"></span>
+    </div>
+    <div class="meta" style="margin-top:6px">검색할 수 있는 문서: <span id="docs"></span></div>
+    <div class="row" id="examples" style="margin-top:8px"></div>
+  </div>
+  <div id="log"></div>
+  <div class="card">
+    <textarea id="q" maxlength="500" placeholder="도로교통에 대해 물어보세요 (Enter 전송, Shift+Enter 줄바꿈)"></textarea>
+    <div class="row" style="margin-top:8px">
+      답변 모델 <span id="models" class="row"></span>
+      프롬프트 <select id="prompt"></select>
+      <label><input type="checkbox" id="verify" checked> AI 교차 검증</label>
+      <button class="chip" id="clear">대화 지우기</button>
+      <button class="send" id="send">전송</button>
+    </div>
+    <div class="meta" id="state"></div>
+  </div>
+  <details class="card"><summary>평가 지표 (자동 Eval)</summary><div id="evals" class="wrap"></div></details>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+// 모든 글자는 textContent로 넣는다 (모델·웹에서 온 내용이 HTML로 실행되지 않게).
+function h(tag, props = {}, ...kids) {
+  const el = Object.assign(document.createElement(tag), props);
+  el.append(...kids.filter(k => k !== null && k !== undefined && k !== false));
+  return el;
+}
+const table = (head, rows) => h('div', {className: 'wrap'}, h('table', {},
+  h('tr', {}, ...head.map(x => h('th', {textContent: x}))),
+  ...rows.map(r => h('tr', {}, ...r.map(c => h('td', {}, c instanceof Node ? c : String(c ?? '-')))))));
+async function api(path, body) {
+  const r = await fetch(path, body ? {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)} : {});
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(typeof d.detail === 'string' ? d.detail : '요청에 실패했습니다 (' + r.status + ')');
+  return d;
+}
+let history = [];
+let who = {grade: 1, code: ''};
+const EXAMPLES = [
+  '어린이보호구역 제한속도는 몇 km이고, 2025년 초등학생 교통사고 사망자는 몇 명인가요?',
+  '2025년 차대차 사고 유형 중 가장 많은 것은 몇 건인가요?',
+  '덕평휴게소의 전기차 충전기는 몇 대이고 어느 고속도로에 있나요?',
+  '사고 다발구간은 얼마나 자주 점검하나요?',
+  '무인 단속장비 1대 설치 예산은 얼마인가요?',
+];
+
+async function loadDocs() {
+  const docs = await api('/api/docs', who);
+  $('docs').textContent = docs.map(d => `${d.name} [${d.level}]`).join(', ');
+}
+async function setGrade(grade, code) {
+  const previous = who;
+  who = {grade, code};
+  try {
+    await loadDocs();
+    // 등급이 바뀌면 이전 등급에서 본 내용이 다음 질문에 섞이지 않게 대화를 비운다
+    history = []; $('log').replaceChildren();
+    $('gradeState').textContent = grade > 1 ? '확인됨' : '';
+  } catch (e) {
+    who = previous;
+    $('gradeState').textContent = e.message;
+  }
+}
+
+async function init() {
+  const meta = await api('/api/meta');
+  for (const [k, v] of Object.entries(meta.grades)) $('grade').append(h('option', {value: k, textContent: v}));
+  $('grade').onchange = () => {
+    const g = Number($('grade').value);
+    $('code').hidden = $('apply').hidden = g === 1;
+    $('code').value = '';
+    if (g === 1) setGrade(1, ''); else $('gradeState').textContent = '접근 코드를 입력하고 확인을 누르세요.';
+  };
+  $('apply').onclick = () => setGrade(Number($('grade').value), $('code').value);
+  for (const m of meta.models)
+    $('models').append(h('label', {}, h('input', {type: 'checkbox', value: m.key, checked: m.key === 'sonnet' || m.key === 'llama'}), ' ' + m.label));
+  for (const [k, v] of Object.entries(meta.prompts)) $('prompt').append(h('option', {value: k, textContent: v}));
+  for (const q of EXAMPLES) $('examples').append(h('button', {className: 'chip', textContent: q, onclick: () => { $('q').value = q; ask(); }}));
+  const names = {base: '기준선', base_r2: '기준선 2회차', prompt_v1: '단순 프롬프트', ans_haiku: '답변 Haiku', ans_llama: '답변 Llama', no_verify: '검증 끔'};
+  $('evals').replaceChildren(meta.evals.length
+    ? table(['실험', '문항', '정답성', '인용 정밀도', '라우팅', '검색 재현율', '지연(초)', '비용($)'],
+        meta.evals.map(e => [names[e.name] || e.name, e.n, e.correctness, e.citation_precision, e.routing_acc, e.retrieval_recall, e.latency_s, e.cost_usd]))
+    : h('div', {className: 'meta', textContent: '아직 평가를 돌리기 전입니다.'}));
+  await loadDocs();
+}
+
+function checkRows(d) {
+  const last = d.verdicts[d.verdicts.length - 1];
+  if (!last || !d.claims.length) return null;
+  const get = (o, i) => o && o[i];
+  const mark = v => v ? (v.supported ? '✅' : '❌') : '-';
+  return d.claims.map((c, i) => [c.text, c.evidence_ids.join(', '), mark(get(last.llama, i)), mark(get(last.haiku, i)),
+    mark(get(last.final, i)) + (get(last.final, i)?.by === 'adjudicator' ? ' (Sonnet 판정)' : '')]);
+}
+
+function traceTable(d) {
+  const max = Math.max(...d.spans.map(s => s.start_s + s.duration_s), 0.001);
+  return table(['단계', '모델', '타임라인', '초', '토큰', '비용', ''], d.spans.map(s => {
+    const bar = h('div', {className: 'bar'});
+    bar.style.width = (s.duration_s / max * 100) + 'px';
+    bar.style.marginLeft = (s.start_s / max * 100) + 'px';
+    return [s.kind === 'node' ? s.name : '└ ' + s.name, s.model || s.kind, bar, s.duration_s,
+      s.input_tokens == null ? '-' : `${s.input_tokens}/${s.output_tokens}`, s.cost_usd == null ? '-' : '$' + s.cost_usd, s.error ? '오류' : ''];
+  }));
+}
+
+function answerCard(d) {
+  if (d.error) return h('div', {className: 'card'}, h('b', {textContent: d.label}), h('div', {className: 'badge bad', textContent: d.error}));
+  const rows = checkRows(d);
+  const failed = rows ? rows.filter(r => r[4].startsWith('❌')).length : 0;
+  const badge = !rows ? h('span', {className: 'badge info', textContent: '교차 검증 없음'})
+    : failed ? h('span', {className: 'badge bad', textContent: `근거 확인 필요 ${failed}/${rows.length}`})
+    : h('span', {className: 'badge ok', textContent: `검증 통과 ${rows.length}/${rows.length}`});
+  const evidence = d.evidence.map(e => h('details', {},
+    h('summary', {textContent: `[${e.id}] ${e.title}`}),
+    /^https?:\/\//.test(e.source) ? h('a', {href: e.source, textContent: e.source, target: '_blank', rel: 'noopener noreferrer'}) : null,
+    h('div', {className: 'answer meta', textContent: e.text.slice(0, 700)})));
+  return h('div', {className: 'card'},
+    h('b', {textContent: d.label}),
+    h('div', {className: 'answer', textContent: d.answer}),
+    h('div', {className: 'row', style: 'margin-top:8px'}, badge,
+      h('span', {className: 'meta', textContent: `${d.summary.latency_s}초 · $${d.summary.cost_usd.toFixed(4)}`})),
+    rows && h('details', {}, h('summary', {textContent: 'AI 교차 검증 결과'}), table(['주장', '근거', 'Llama', 'Claude', '최종'], rows)),
+    evidence.length > 0 && h('details', {}, h('summary', {textContent: `근거 ${evidence.length}개`}), ...evidence),
+    h('details', {}, h('summary', {textContent: `처리 과정 (트레이스 ${d.run_id})`}), traceTable(d)));
+}
+
+async function ask() {
+  const question = $('q').value.trim();
+  const models = [...$('models').querySelectorAll('input:checked')].map(i => i.value);
+  if (!question || $('send').disabled) return;
+  if (!models.length || models.length > 3) { $('state').textContent = '답변 모델을 1~3개 고르세요.'; return; }
+  $('send').disabled = true; $('q').value = '';
+  $('log').append(h('div', {className: 'card me', textContent: question}));
+  const t0 = Date.now();
+  const timer = setInterval(() => $('state').textContent = `에이전트 실행 중 (분류 → 검색 → 답변 → 교차 검증) ${Math.round((Date.now() - t0) / 1000)}초`, 500);
+  try {
+    const d = await api('/api/chat', {question, history, models, prompt: $('prompt').value, verify: $('verify').checked, ...who});
+    const ok = d.results.find(r => !r.error);
+    $('log').append(h('div', {className: 'grid'}, ...d.results.map(answerCard)));
+    history = [...history, {role: 'user', content: question}, {role: 'assistant', content: (ok?.answer || '').slice(0, 4000)}].slice(-8);
+    clearInterval(timer); $('state').textContent = '';
+  } catch (e) {
+    clearInterval(timer); $('state').textContent = e.message;
+  } finally {
+    $('send').disabled = false;
+  }
+}
+$('send').onclick = ask;
+$('q').addEventListener('keydown', e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); ask(); } });
+$('clear').onclick = () => { history = []; $('log').replaceChildren(); };
+init().then(() => {
+  if (location.hash !== '#demo') return;
+  for (const i of $('models').querySelectorAll('input')) i.checked = ['sonnet', 'llama', 'gpt'].includes(i.value);
+  $('q').value = '2025년 초등학생 교통사고 사망자를 모두 합하면 몇 명인가요?';
+  $('q').scrollIntoView({behavior: 'smooth', block: 'center'});
+  setTimeout(ask, 6000);
+}).catch(e => $('state').textContent = e.message);
+</script>
+</body>
+</html>

@@ -8,13 +8,15 @@ from __future__ import annotations
 import contextvars
 import functools
 import json
+import os
 import time
 import traceback
 import uuid
 from pathlib import Path
 from typing import Any, Callable
 
-TRACE_DIR = Path(__file__).resolve().parent.parent / "traces"
+# 버셀 함수는 /tmp만 쓸 수 있다
+TRACE_DIR = Path(os.getenv("TRACE_DIR") or ("/tmp/traces" if os.getenv("VERCEL") else Path(__file__).resolve().parent.parent / "traces"))
 
 _current_run: contextvars.ContextVar["Tracer | None"] = contextvars.ContextVar("run", default=None)
 _current_span: contextvars.ContextVar[str | None] = contextvars.ContextVar("span", default=None)

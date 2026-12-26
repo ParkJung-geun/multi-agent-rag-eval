@@ -1,13 +1,18 @@
-"""모델 배치와 실행 설정."""
-from dataclasses import dataclass
+"""모델 배치와 실험 설정."""
+from dataclasses import dataclass, replace
 
 HAIKU = "claude-haiku-5-5"
 SONNET = "claude-sonnet-5-6"
+OPENAI = "openai/gpt-5-mini"  # 배포판(AI Gateway)에서만
+LLAMA = "llama3.1:8b"  # 로컬 Ollama (http://localhost:11434), 비용 0
+
+OLLAMA_URL = "http://localhost:11434"
 
 # 1M 토큰당 달러 (input, output)
 PRICES = {
     HAIKU: (0.10, 0.50),
     SONNET: (2.00, 10.00),
+    LLAMA: (0.0, 0.0),
 }
 WEB_SEARCH_PRICE = 10.0 / 1000  # 검색 1회당 달러
 
@@ -22,39 +27,51 @@ class AgentConfig:
     effort: str
     max_tokens: int
 
+    @property
+    def local(self) -> bool:
+        return self.model in (LLAMA, OPENAI)
 
-PLANNER = AgentConfig(HAIKU, "low", 8000)
-RESEARCHER = AgentConfig(HAIKU, "low", 16000)
-WRITER = AgentConfig(SONNET, "medium", 16000)
-CRITIC = AgentConfig(SONNET, "medium", 8000)
+
+ROUTER = AgentConfig(HAIKU, "low", 4000)
+DOC_AGENT = AgentConfig(HAIKU, "low", 8000)
+WEB_AGENT = AgentConfig(HAIKU, "low", 16000)
+ANSWERER = AgentConfig(SONNET, "medium", 8000)
+VERIFIER_LOCAL = AgentConfig(LLAMA, "-", 4000)
+VERIFIER_CLAUDE = AgentConfig(HAIKU, "low", 8000)
+ADJUDICATOR = AgentConfig(SONNET, "medium", 8000)
 JUDGE = AgentConfig(SONNET, "medium", 8000)
 
-MAX_SEARCHES_PER_QUESTION = 4  # 잘못된 입력으로 실패한 호출도 한도에 포함된다
-CRITIC_PASS_SCORE = 4  # 1~5점 평균이 이 값 이상이면 통과
+DOC_TOP_K = 4            # search_docs 1회당 청크 수
+MAX_DOC_TOOL_ROUNDS = 3  # DocRetriever의 도구 호출 라운드 상한
+MAX_EVIDENCE_DOCS = 12   # Answerer에 넘기는 문서 청크 상한
+MAX_WEB_SEARCHES = 3
 
 
 @dataclass(frozen=True)
 class PipelineVersion:
+    """eval 실험 단위. 한 번에 하나만 바꾼다."""
     name: str
-    critic_loop: bool  # False면 Critic은 점수만 매기고 되돌리지 않는다
-    max_revisions: int
-    checklist: bool = False  # Planner가 '꼭 다룰 포인트'를 만들고 Researcher·Writer·Critic이 공유
-    report_words: int = 900
-    ranked_checklist: bool = False  # v3.1: 체크리스트를 중요도 순 최대 8개로 제한
-    # web_search_20260318은 동적 필터링(코드 실행 안에서 검색)을 쓴다. v4는 코드 실행이 없는 기본 도구를 쓴다.
-    search_tool: str = "web_search_20260318"
+    answer_prompt: str = "v2"        # 1주차 프롬프트 비교: v1(단순) / v2(주장 단위 인용 규칙)
+    answer_model: str = SONNET       # 1주차 다중 LLM 비교: Sonnet / Haiku / Llama
+    verify: bool = True              # AI 교차 검증 켜기/끄기
+    max_revisions: int = 1
+
+    def answerer(self) -> AgentConfig:
+        if self.answer_model == SONNET:
+            return ANSWERER
+        if self.answer_model == HAIKU:
+            return replace(ANSWERER, model=HAIKU, effort="low")
+        return replace(ANSWERER, model=self.answer_model, effort="-")
 
 
 VERSIONS = {
-    "v1": PipelineVersion("v1", critic_loop=False, max_revisions=0),
-    "v2": PipelineVersion("v2", critic_loop=True, max_revisions=1),
-    "v3": PipelineVersion("v3", critic_loop=True, max_revisions=1, checklist=True, report_words=1300),
-    "v3_1": PipelineVersion("v3_1", critic_loop=True, max_revisions=1, checklist=True, report_words=1300,
-                            ranked_checklist=True),
-    "v4": PipelineVersion("v4", critic_loop=True, max_revisions=1, checklist=True, report_words=1300,
-                          ranked_checklist=True, search_tool="web_search_20250305"),
+    "base": PipelineVersion("base"),
+    "prompt_v1": PipelineVersion("prompt_v1", answer_prompt="v1"),
+    "ans_haiku": PipelineVersion("ans_haiku", answer_model=HAIKU),
+    "ans_llama": PipelineVersion("ans_llama", answer_model=LLAMA),
+    "no_verify": PipelineVersion("no_verify", verify=False, max_revisions=0),
+    "prompt_v1_no_verify": PipelineVersion("prompt_v1_no_verify", answer_prompt="v1", verify=False, max_revisions=0),
 }
-MAX_KEY_POINTS = 8
 
 
 def cost_usd(model: str, input_tokens: int, output_tokens: int, searches: int = 0) -> float:

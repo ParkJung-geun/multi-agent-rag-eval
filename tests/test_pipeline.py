@@ -1,4 +1,4 @@
-"""API 없이 그래프·트레이싱·지표를 검증한다 (가짜 Anthropic 클라이언트)."""
+"""API·Ollama 없이 그래프·도구 루프·교차 검증·트레이싱을 검증한다 (가짜 클라이언트)."""
 from __future__ import annotations
 
 import json
@@ -7,220 +7,244 @@ from types import SimpleNamespace as NS
 import pytest
 
 from app import llm, tracing
-from app.graph import build_graph, route_after_critic, run
-from app.nodes import (Critique, CritiqueWithChecklist, KeyPoint, Plan, PlanRanked, PlanWithChecklist,
-                       SubQuestion)
-from eval.evaluators import Judgement, citation_metrics
-
-REPORT = """# 제목
-
-## 요약
-이 리포트는 테스트용 요약 문단입니다. 충분히 긴 문장으로 씁니다 [1].
-
-## 본론
-첫 번째 본문 문단은 출처가 있습니다. 내용이 충분히 길어야 문단으로 셉니다 [1][2].
-
-두 번째 본문 문단은 출처가 없습니다. 이 문단은 인용 비율을 낮추는 역할을 합니다.
-
-세 번째 문단은 없는 출처 번호를 씁니다. 잘못된 인용으로 집계되어야 합니다 [9].
-
-## 출처
-[1] A - https://a.example
-[2] B - https://b.example
-"""
+from app.config import LLAMA
+from app.graph import run
+from app.nodes import Answer, ClaimOut, Route, Verdict, Verdicts, web_evidence
+from app.rag import store as store_mod
+from app.rag.store import Chunk, chunk_records
 
 
 def usage(i=100, o=50, searches=0):
     return NS(input_tokens=i, output_tokens=o, server_tool_use=NS(web_search_requests=searches))
 
 
+class FakeStore:
+    def __init__(self):
+        self.chunks = [Chunk(1, "교통사고_사고유형별_2025.txt", "사고유형 문서\n횡단중 사고 13,777건"),
+                       Chunk(2, "휴게소_전기차충전소_2026.txt", "충전소 문서\n[안성휴게소] 충전기 총 10대")]
+        self.queries: list[str] = []
+
+    def search(self, query, k=4, max_level=3):
+        self.queries.append(query)
+        return [(c, 0.9 - 0.1 * i) for i, c in enumerate(self.chunks[:k])]
+
+    def docs(self):
+        return sorted({c.doc for c in self.chunks})
+
+    def catalog(self, max_level=3):
+        return [f"{d}: 설명" for d in self.docs()]
+
+
 class FakeMessages:
-    def __init__(self, critic_passes: list[bool]):
-        self.critic_passes = list(critic_passes)
+    """route, Answer 순서, Haiku 검증 결과, 판정자 결과를 조정할 수 있는 가짜 Claude."""
+
+    def __init__(self, route="docs", haiku_supported=(True,), adjudicator_supported=True, answers=None):
+        self.route = route
+        self.haiku_supported = list(haiku_supported)
+        self.adjudicator_supported = adjudicator_supported
+        self.answers = list(answers or [])
         self.calls: list[dict] = []
 
     def create(self, **kw):
         self.calls.append(kw)
-        if kw.get("tools"):  # researcher
-            content = [
-                NS(type="web_search_tool_result", content=[NS(url="https://a.example", title="A"),
-                                                           NS(url="https://b.example", title="B")]),
-                NS(type="text", text="요약 내용", citations=None),
-            ]
-            return NS(content=content, stop_reason="end_turn", usage=usage(searches=1), model=kw["model"])
-        return NS(content=[NS(type="text", text=REPORT)], stop_reason="end_turn", usage=usage(), model=kw["model"])
+        names = [t.get("name") for t in kw.get("tools", [])]
+        if "search_docs" in names:
+            if kw.get("tool_choice", {}).get("type") == "none" or len(kw["messages"]) > 1:
+                return NS(content=[NS(type="text", text="D1 찾음")], stop_reason="end_turn", usage=usage(), model=kw["model"])
+            return NS(content=[NS(type="tool_use", id="tu1", name="search_docs", input={"query": "횡단 사고", "k": 2})],
+                      stop_reason="tool_use", usage=usage(), model=kw["model"])
+        if "web_search" in names:
+            cits = [NS(url="https://w.example/a", title="A", cited_text="2026년 전기차 50만 대"),
+                    NS(url="https://w.example/a", title="A", cited_text="2026년 전기차 50만 대")]
+            return NS(content=[NS(type="text", text="전기차가 늘었다", citations=cits)],
+                      stop_reason="end_turn", usage=usage(searches=1), model=kw["model"])
+        raise AssertionError(f"예상하지 못한 create 호출: {names}")
 
     def parse(self, **kw):
         self.calls.append(kw)
         fmt = kw["output_format"]
-        if fmt is Plan:
-            out = Plan(sub_questions=["하위1", "하위2", "하위3"])
-        elif fmt is PlanRanked:
-            out = PlanRanked(sub_questions=["하위1", "하위2", "하위3"],
-                             key_points=[KeyPoint(point=f"포인트{i}", sub_question_index=(i % 4) + 1) for i in range(10)])
-        elif fmt is PlanWithChecklist:
-            out = PlanWithChecklist(sub_questions=[SubQuestion(question=f"하위{i}", must_cover=[f"포인트{i}"])
-                                                   for i in range(1, 4)])
-        elif fmt in (Critique, CritiqueWithChecklist):
-            ok = self.critic_passes.pop(0) if self.critic_passes else True
-            s = 5 if ok else 3
-            extra = {"missing_points": [] if ok else ["포인트2"]} if fmt is CritiqueWithChecklist else {}
-            out = fmt(coverage=s, accuracy=s, citation=s, structure=s, passed=ok, feedback="고칠 점", **extra)
-        elif fmt is Judgement:
-            out = Judgement(key_points=[], claims_total=4, claims_supported=3, unsupported_examples=[])
+        if fmt is Route:
+            out = Route(route=self.route, reason="테스트", doc_query="횡단 사고", web_query="전기차")
+        elif fmt is Answer:
+            out = self.answers.pop(0) if self.answers else Answer(
+                answer="횡단중 사고는 13,777건입니다 [D1].",
+                claims=[ClaimOut(text="횡단중 사고는 13,777건", evidence_ids=["D1"])])
+        elif fmt is Verdicts:
+            if "엇갈린" in kw["system"]:
+                out = Verdicts(verdicts=[Verdict(claim_index=0, supported=self.adjudicator_supported, reason="판정")])
+            else:
+                ok = self.haiku_supported.pop(0) if self.haiku_supported else True
+                out = Verdicts(verdicts=[Verdict(claim_index=0, supported=ok, reason="haiku")])
+        else:
+            raise AssertionError(fmt)
         return NS(parsed_output=out, stop_reason="end_turn", usage=usage(), model=kw["model"], content=[])
 
 
-def fake_client(critic_passes):
-    return NS(beta=NS(messages=FakeMessages(critic_passes)))
+class FakeOllama:
+    def __init__(self, supported=(True,)):
+        self.supported = list(supported)
+        self.calls: list[dict] = []
+
+    def __call__(self, url, json=None, timeout=None):  # noqa: A002 - httpx.post 시그니처
+        self.calls.append(json)
+        props = json["format"].get("properties", {})
+        if "verdicts" in props:
+            ok = self.supported.pop(0) if self.supported else True
+            content = Verdicts(verdicts=[Verdict(claim_index=0, supported=ok, reason="llama")]).model_dump_json()
+        else:
+            content = Answer(answer="라마 답변 [D1]", claims=[ClaimOut(text="라마 주장", evidence_ids=["D1"])]).model_dump_json()
+        data = {"message": {"content": content}, "prompt_eval_count": 300, "eval_count": 40, "done_reason": "stop"}
+        return NS(raise_for_status=lambda: None, json=lambda: data)
 
 
 @pytest.fixture(autouse=True)
-def tmp_traces(tmp_path, monkeypatch):
+def env(tmp_path, monkeypatch):
     monkeypatch.setattr(tracing, "TRACE_DIR", tmp_path)
-    yield tmp_path
+    store_mod.set_store(FakeStore())
+    yield
+    store_mod.set_store(None)
     llm.set_client(None)
 
 
-def test_graph_has_expected_nodes():
-    nodes = set(build_graph().get_graph().nodes)
-    assert {"planner", "researcher", "writer", "critic"} <= nodes
+def setup(monkeypatch, msgs: FakeMessages, ollama: FakeOllama | None = None):
+    llm.set_client(NS(beta=NS(messages=msgs)))
+    ollama = ollama or FakeOllama()
+    import httpx
+    monkeypatch.setattr(httpx, "post", ollama)
+    return msgs, ollama
 
 
-def test_v2_revises_until_critic_passes():
-    client = fake_client([False, True])
-    llm.set_client(client)
-    state, tracer = run("질문", version="v2")
+def test_docs_route_uses_tool_loop_and_agreeing_verifiers(monkeypatch):
+    msgs, ollama = setup(monkeypatch, FakeMessages(route="docs"))
+    state, tracer = run("횡단 사고는 몇 건?", "base")
+    assert state["route"] == "docs"
+    assert [e["id"] for e in state["evidence"]] == ["D1", "D2"]
+    assert state["tool_calls"] == [{"tool": "search_docs", "input": {"query": "횡단 사고", "k": 2}}]
+    v = state["verdicts"][-1]
+    assert v["disputed"] == [] and v["final"][0]["by"] == "agree"
+    assert state["unsupported"] == [] and state["revisions"] == 0
+    s = tracer.summary()
+    assert s["nodes"] == ["router", "doc_retriever", "answerer", "verifiers"]
+    spans = tracer.spans
+    assert any(x["kind"] == "tool" and x["name"] == "search_docs" for x in spans)
+    llama = [x for x in spans if x["kind"] == "llm" and x.get("model") == LLAMA]
+    assert llama and llama[0]["cost_usd"] == 0.0 and llama[0]["input_tokens"] == 300
+
+
+def test_tool_round_limit_forces_answer():
+    msgs = FakeMessages()
+    llm.set_client(NS(beta=NS(messages=msgs)))
+    from app.config import DOC_AGENT
+    from app.nodes import SEARCH_DOCS_TOOL
+    calls = []
+    resp, usages, recorded = llm.call_tools("t", DOC_AGENT, "s", "u", [SEARCH_DOCS_TOOL],
+                                            lambda n, a: calls.append(a) or "결과", max_rounds=0)
+    assert msgs.calls[0]["tool_choice"] == {"type": "none"} and calls == []
+
+
+def test_web_citations_become_evidence_and_dedupe():
+    blocks = [NS(type="text", text="x", citations=[
+        NS(url="https://a", title="A", cited_text="원문1"), NS(url="https://a", title="A", cited_text="원문1"),
+        NS(url="https://b", title="B", cited_text="원문2")]), NS(type="text", text="y", citations=None)]
+    ev = web_evidence(blocks)
+    assert [(e["id"], e["text"]) for e in ev] == [("W1", "원문1"), ("W2", "원문2")]
+
+
+def test_both_route_runs_doc_and_web_in_parallel(monkeypatch):
+    setup(monkeypatch, FakeMessages(route="both"))
+    state, tracer = run("전기차와 충전기", "base")
+    ids = sorted(e["id"] for e in state["evidence"])
+    assert ids == ["D1", "D2", "W1"]
+    assert set(tracer.summary()["nodes"]) >= {"doc_retriever", "web_researcher"}
+    assert tracer.summary()["nodes"].count("answerer") == 1
+
+
+def test_none_route_skips_retrieval(monkeypatch):
+    msgs, _ = setup(monkeypatch, FakeMessages(route="none", answers=[
+        Answer(answer="제공된 근거로는 답할 수 없습니다", claims=[], abstained=True)]))
+    state, tracer = run("우리 회사 셔틀 이용객 수?", "base")
+    assert state["evidence"] == [] and state["abstained"] is True
+    assert tracer.summary()["nodes"] == ["router", "answerer", "verifiers"]
+
+
+def test_disagreement_goes_to_adjudicator_then_revision(monkeypatch):
+    # Llama는 통과, Haiku는 실패 → 판정자(Sonnet)가 실패로 결정 → 1회 수정 → 두 번째 검증은 둘 다 통과
+    msgs, _ = setup(monkeypatch, FakeMessages(haiku_supported=[False, True], adjudicator_supported=False),
+                    FakeOllama(supported=[True, True]))
+    state, tracer = run("횡단 사고는 몇 건?", "base")
+    first, second = state["verdicts"]
+    assert first["disputed"] == [0] and first["final"][0]["by"] == "adjudicator"
+    assert second["disputed"] == [] and state["unsupported"] == []
     assert state["revisions"] == 1
-    assert state["first_pass"] is False
-    assert state["critique"]["passed"] is True
-    names = [s["name"] for s in tracer.spans if s["kind"] == "node"]
-    assert names == ["planner", "researcher", "writer", "critic", "writer", "critic"]
+    answer_calls = [c for c in msgs.calls if c.get("output_format") is Answer]
+    assert "검증 결과" in answer_calls[1]["messages"][0]["content"]
 
 
-def test_v2_stops_at_max_revisions():
-    llm.set_client(fake_client([False, False, False, False]))
-    state, _ = run("질문", version="v2")
-    assert state["revisions"] == 1
-    assert state["critique"]["passed"] is False
+def test_revision_cap(monkeypatch):
+    setup(monkeypatch, FakeMessages(haiku_supported=[False, False]), FakeOllama(supported=[False, False]))
+    state, _ = run("횡단 사고는 몇 건?", "base")
+    assert state["revisions"] == 1 and state["unsupported"] == [0] and len(state["verdicts"]) == 2
 
 
-def test_v1_has_no_loop():
-    llm.set_client(fake_client([False]))
-    state, tracer = run("질문", version="v1")
-    assert state["revisions"] == 0
-    assert [s["name"] for s in tracer.spans if s["kind"] == "node"][-1] == "critic"
+def test_no_verify_version_skips_verifiers(monkeypatch):
+    _, ollama = setup(monkeypatch, FakeMessages())
+    state, tracer = run("횡단 사고는 몇 건?", "no_verify")
+    assert "verifiers" not in tracer.summary()["nodes"] and ollama.calls == []
 
 
-def test_trace_file_records_usage_and_cost(tmp_traces):
-    llm.set_client(fake_client([True]))
-    _, tracer = run("질문", version="v2")
-    records = [json.loads(l) for l in tracer.path.read_text().splitlines()]
-    assert records[0]["type"] == "run_start" and records[-1]["type"] == "run_end"
-    llm_spans = [r for r in records if r.get("kind") == "llm"]
-    assert {s["name"] for s in llm_spans} == {"planner", "researcher", "writer", "critic"}
-    # 리서처 LLM span은 노드 span을 부모로 가진다 (스레드에서도)
-    node_ids = {r["span_id"]: r["name"] for r in records if r.get("kind") == "node"}
-    assert all(node_ids.get(s["parent_id"]) == s["name"] for s in llm_spans)
-    summary = records[-1]["summary"]
-    assert summary["web_searches"] == 3 and summary["cost_usd"] > 0
+def test_llama_answerer_version(monkeypatch):
+    msgs, ollama = setup(monkeypatch, FakeMessages())
+    state, _ = run("횡단 사고는 몇 건?", "ans_llama")
+    assert state["answer"] == "라마 답변 [D1]"
+    assert not any(c.get("output_format") is Answer for c in msgs.calls)
+    assert len(ollama.calls) == 2  # 답변 1 + 검증 1
 
 
-def test_sources_are_deduplicated():
-    llm.set_client(fake_client([True]))
-    state, _ = run("질문", version="v2")
-    assert [s["url"] for s in state["sources"]] == ["https://a.example", "https://b.example"]
-    assert all(n["source_ids"] == [1, 2] for n in state["notes"])
+def test_verifier_failure_falls_back_to_adjudicator(monkeypatch):
+    def broken(*a, **k):
+        import httpx
+        raise httpx.ConnectError("off")
+    setup(monkeypatch, FakeMessages(adjudicator_supported=True))
+    import httpx
+    monkeypatch.setattr(httpx, "post", broken)
+    state, _ = run("횡단 사고는 몇 건?", "base")
+    v = state["verdicts"][-1]
+    assert "llama" in v["errors"] and v["final"][0]["by"] == "adjudicator"
 
 
-def test_sonnet_calls_use_fallback_and_haiku_does_not():
-    client = fake_client([True])
-    llm.set_client(client)
-    run("질문", version="v2")
-    for kw in client.beta.messages.calls:
-        if kw["model"] == "claude-sonnet-5-6":
-            assert kw["fallbacks"] == "default"
+def test_sonnet_uses_fallback_haiku_does_not(monkeypatch):
+    msgs, _ = setup(monkeypatch, FakeMessages())
+    run("횡단 사고는 몇 건?", "base")
+    for c in msgs.calls:
+        if c["model"].startswith("claude-sonnet"):
+            assert c["fallbacks"] == "default"
         else:
-            assert "fallbacks" not in kw
-        assert kw["thinking"] == {"type": "adaptive"}
+            assert "fallbacks" not in c
 
 
-def test_route_after_critic():
-    assert route_after_critic({"version": "v1", "critique": {"passed": False}, "revisions": 0}) == "end"
-    assert route_after_critic({"version": "v2", "critique": {"passed": False}, "revisions": 0}) == "revise"
-    assert route_after_critic({"version": "v2", "critique": {"passed": True}, "revisions": 0}) == "end"
-    assert route_after_critic({"version": "v2", "critique": {"passed": False}, "revisions": 1}) == "end"
+def test_chunk_records_keeps_records_whole():
+    recs = [f"[지역{i}] " + "가" * 150 for i in range(6)]
+    chunks = chunk_records("제목줄", recs, size=500)
+    assert all(c.startswith("제목줄\n") for c in chunks)
+    body = "\n".join(c.split("\n", 1)[1] for c in chunks).split("\n")
+    assert body == recs  # 기록이 중간에 잘리지 않는다
 
 
-def test_citation_metrics():
-    m = citation_metrics(REPORT, n_sources=2)
-    assert m["paragraphs"] == 4
-    assert m["citation_rate"] == 0.5  # 4문단 중 유효 인용 2문단
-    assert m["invalid_citations"] == 1
+def test_second_model_reuses_evidence_without_routing_again(monkeypatch):
+    fake = FakeMessages(route="docs")
+    setup(monkeypatch, fake)
+    first, _ = run("횡단 사고 건수는?", grade=1)
+    fake.calls.clear()
+    second, _ = run("횡단 사고 건수는?", grade=1, reuse=first)
+    assert second["evidence"] == first["evidence"]
+    assert not any(c.get("output_format") is Route or c.get("tools") for c in fake.calls)
 
 
-def test_refusal_raises():
-    class Refuser(FakeMessages):
-        def create(self, **kw):
-            return NS(content=[], stop_reason="refusal", usage=usage(), model=kw["model"],
-                      stop_details=NS(category="cyber"))
-
-    llm.set_client(NS(beta=NS(messages=Refuser([]))))
-    from app import config
-    with pytest.raises(llm.LLMError):
-        llm.call_text("writer", config.WRITER, "s", [{"role": "user", "content": "x"}])
-
-
-def test_tool_errors_are_detected():
-    resp = NS(content=[NS(type="web_search_tool_result", content=NS(error_code="invalid_tool_input")),
-                       NS(type="web_search_tool_result", content=[NS(url="u", title="t")])])
-    assert llm.tool_errors(resp) == ["invalid_tool_input"]
-
-
-def test_v3_checklist_flows_to_all_agents():
-    client = fake_client([False, True])
-    llm.set_client(client)
-    state, _ = run("질문", version="v3")
-    assert state["must_cover"] == [["포인트1"], ["포인트2"], ["포인트3"]]
-    calls = client.beta.messages.calls
-    research = [c for c in calls if c.get("tools")]
-    assert all("꼭 확인할 포인트" in c["messages"][0]["content"] for c in research)
-    writers = [c for c in calls if c["model"] == "claude-sonnet-5-6" and "output_format" not in c]
-    assert "꼭 다룰 포인트" in writers[0]["messages"][0]["content"]
-    assert "1300단어" in writers[0]["messages"][0]["content"]
-    assert "빠진 포인트 (반드시 추가)" in writers[1]["messages"][0]["content"]  # 수정 시 Critic의 누락 목록 반영
-    assert state["critique"]["passed"] and state["revisions"] == 1
-
-
-def test_v2_prompt_unchanged_by_v3():
-    client = fake_client([True])
-    llm.set_client(client)
-    run("질문", version="v2")
-    writer = [c for c in client.beta.messages.calls if c["model"] == "claude-sonnet-5-6" and "output_format" not in c][0]
-    assert "900단어" in writer["messages"][0]["content"] and "꼭 다룰 포인트" not in writer["messages"][0]["content"]
-
-
-def test_v3_1_caps_checklist_and_routes_points():
-    llm.set_client(fake_client([True]))
-    state, _ = run("질문", version="v3_1")
-    flat = [p for ps in state["must_cover"] for p in ps]
-    assert sorted(flat) == [f"포인트{i}" for i in range(8)]  # 중요도 상위 8개만 남는다
-    assert len(state["must_cover"]) == 3  # 하위 질문 수와 같다
-    # sub_question_index 4는 범위를 벗어나므로 마지막 하위 질문으로 간다
-    assert "포인트3" in state["must_cover"][2]
-
-
-def test_v4_uses_basic_search_tool_and_v3_1_keeps_dynamic():
-    for ver, expected in (("v4", "web_search_20250305"), ("v3_1", "web_search_20260318")):
-        client = fake_client([True])
-        llm.set_client(client)
-        run("질문", version=ver)
-        tools = [c["tools"][0]["type"] for c in client.beta.messages.calls if c.get("tools")]
-        assert tools and set(tools) == {expected}
-
-
-def test_failed_notes_heuristic():
-    from eval.evaluators import failed_notes
-    notes = [{"summary": "웹 검색 도구의 사용 한도가 초과되어 자료를 찾지 못했습니다."},
-             {"summary": "CCS는 포집·수송·저장 단계로 나뉩니다. 일부 수치는 자료에서 확인되지 않음."}]
-    assert failed_notes(notes) == 1
+def test_answer_without_claim_list_is_still_verified(monkeypatch):
+    """Llama가 주장 목록을 본문에 섞어 쓰면, 문장에서 주장을 뽑아 검증해야 한다."""
+    messy = Answer(answer="횡단중 사고는 13,777건입니다 [D1]. 사망자는 13명입니다.\nclaims: 덧붙은 글 [W2]", claims=[])
+    setup(monkeypatch, FakeMessages(route="docs", haiku_supported=(True,), answers=[messy, messy]))
+    state, _ = run("횡단 사고 건수는?")
+    assert state["answer"] == "횡단중 사고는 13,777건입니다 [D1]. 사망자는 13명입니다."
+    assert [c["evidence_ids"] for c in state["claims"]] == [["D1"], []]
+    assert state["verdicts"]

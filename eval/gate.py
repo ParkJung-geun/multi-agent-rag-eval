@@ -1,7 +1,8 @@
 """회귀 게이트: 후보 버전이 기준 버전보다 나빠졌으면 실패(exit 1)한다.
 
-    python -m eval.gate --baseline v3_1 --candidate v4
-    python -m eval.gate --baseline v4 --candidate v4_12q     # 같은 버전 재실행 편차 확인
+    python -m eval.gate --baseline base --candidate prompt_v1
+    python -m eval.gate --baseline base --candidate no_verify --noise base base_r2
+        # --noise: 같은 버전을 두 번 돌린 결과의 차이(잡음)를 재서, 기준을 '잡음의 2배'보다 좁게 잡지 않는다
 
 API를 호출하지 않는다. reports/eval_<이름>.jsonl에 저장된 평가 결과만 읽는다.
 두 결과에 공통으로 있는 문항만 짝지어 비교한다.
@@ -30,10 +31,32 @@ class Thresholds:
 
 
 DEFAULT = Thresholds(
-    max_drop={"coverage": 0.05, "faithfulness": 0.02, "citation_rate": 0.05},
+    max_drop={"correctness": 0.05, "citation_precision": 0.05, "routing_acc": 0.05, "abstention_acc": 0.25},
     max_increase_ratio={"cost_usd": 0.20, "latency_s": 0.30},
-    max_abs={"error_rate": 0.0, "invalid_citations": 0.5, "failed_note_rate": 0.10},
+    max_abs={"error_rate": 0.0, "invalid_citations": 0.5},
 )
+NOISE_FACTOR = 2.0
+
+
+def calibrate(a: list[dict], b: list[dict], th: Thresholds = DEFAULT) -> tuple[Thresholds, dict]:
+    """같은 버전 두 실행(a, b)의 평균 차이를 잡음으로 보고, 기준을 max(기본값, 잡음×2)로 넓힌다."""
+    common = sorted({r["id"] for r in a if "error" not in r} & {r["id"] for r in b if "error" not in r})
+    ra = [r for r in a if r["id"] in common]
+    rb = [r for r in b if r["id"] in common]
+    noise: dict = {}
+    drop = dict(th.max_drop)
+    for k in th.max_drop:
+        x, y = _mean(ra, k), _mean(rb, k)
+        if x is not None and y is not None:
+            noise[k] = round(abs(x - y), 3)
+            drop[k] = round(max(drop[k], NOISE_FACTOR * noise[k]), 3)
+    inc = dict(th.max_increase_ratio)
+    for k in th.max_increase_ratio:
+        x, y = _mean(ra, k), _mean(rb, k)
+        if x and y:
+            noise[k] = round(abs(y / x - 1), 3)
+            inc[k] = round(max(inc[k], NOISE_FACTOR * noise[k]), 3)
+    return Thresholds(drop, inc, dict(th.max_abs), th.min_questions), noise
 
 
 def load(name: str) -> list[dict]:
@@ -46,13 +69,6 @@ def load(name: str) -> list[dict]:
 def _mean(rows: list[dict], key: str) -> float | None:
     vals = [r[key] for r in rows if r.get(key) is not None]
     return sum(vals) / len(vals) if vals else None
-
-
-def _failed_note_rate(rows: list[dict]) -> float | None:
-    notes = sum(r.get("n_notes", 0) for r in rows)
-    if not notes or any("failed_notes" not in r for r in rows):
-        return None
-    return sum(r["failed_notes"] for r in rows) / notes
 
 
 def evaluate(baseline: list[dict], candidate: list[dict], th: Thresholds = DEFAULT) -> dict:
@@ -93,19 +109,19 @@ def evaluate(baseline: list[dict], candidate: list[dict], th: Thresholds = DEFAU
     inv = _mean(pairs_c, "invalid_citations")
     add("invalid_citations", "절대", None, None if inv is None else round(inv, 3),
         f"<= {th.max_abs['invalid_citations']}", inv is not None and inv <= th.max_abs["invalid_citations"])
-    fnr = _failed_note_rate(pairs_c)
-    add("failed_note_rate", "절대", None, None if fnr is None else round(fnr, 3),
-        f"<= {th.max_abs['failed_note_rate']}", fnr is not None and fnr <= th.max_abs["failed_note_rate"],
-        "검색 실패 노트 비율")
 
     return {"passed": all(c["passed"] for c in checks), "checks": checks, "n": len(common),
             "only_in_baseline": sorted(set(b_ok) - set(c_all)), "only_in_candidate": sorted(set(c_all) - set(b_ok))}
 
 
-def render(base_name: str, cand_name: str, result: dict) -> str:
+def render(base_name: str, cand_name: str, result: dict, noise: dict | None = None) -> str:
     verdict = "✅ 통과" if result["passed"] else "❌ 실패"
     lines = [f"# 회귀 게이트: {base_name} → {cand_name}  {verdict}", "",
-             f"공통 문항 {result['n']}개로 짝지어 비교했습니다.", "",
+             f"공통 문항 {result['n']}개로 짝지어 비교했습니다.", ""]
+    if noise:
+        lines += ["잡음 보정: 같은 버전 재실행 차이 " + ", ".join(f"{k} {v}" for k, v in noise.items())
+                  + f" → 기준을 잡음×{NOISE_FACTOR:g}보다 좁게 잡지 않았습니다.", ""]
+    lines += [
              "| 검사 | 종류 | 기준 | 후보 | 조건 | 변화 | 결과 |", "|---|---|---|---|---|---|---|"]
     for c in result["checks"]:
         lines.append(f"| {c['metric']} | {c['kind']} | {'' if c['baseline'] is None else c['baseline']} | "
@@ -122,10 +138,14 @@ def main() -> int:
     p = argparse.ArgumentParser(description="평가 결과로 회귀 여부를 판정한다 (API 호출 없음)")
     p.add_argument("--baseline", required=True, help="기준 결과 이름 (reports/eval_<이름>.jsonl)")
     p.add_argument("--candidate", required=True, help="후보 결과 이름")
+    p.add_argument("--noise", nargs=2, metavar=("RUN_A", "RUN_B"), help="같은 버전 두 실행으로 잡음 보정")
     args = p.parse_args()
 
-    result = evaluate(load(args.baseline), load(args.candidate))
-    text = render(args.baseline, args.candidate, result)
+    th, noise = DEFAULT, None
+    if args.noise:
+        th, noise = calibrate(load(args.noise[0]), load(args.noise[1]))
+    result = evaluate(load(args.baseline), load(args.candidate), th)
+    text = render(args.baseline, args.candidate, result, noise)
     REPORTS.mkdir(exist_ok=True)
     (REPORTS / f"gate_{args.baseline}_vs_{args.candidate}.md").write_text(text, encoding="utf-8")
     print(text)

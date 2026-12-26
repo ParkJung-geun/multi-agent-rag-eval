@@ -1,205 +1,278 @@
-"""Planner / Researcher / Writer / Critic 노드."""
+"""그래프 노드. 각 노드는 상태 일부를 반환하고, 모든 LLM·도구 호출은 트레이스에 남는다."""
 from __future__ import annotations
 
 import contextvars
-import importlib
+import json
+import re
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from . import config
-from .llm import call_parsed, call_text, text_of
-from .state import Note, ResearchState, Source
+from . import prompts
+from .access import ADMIN
+from .config import (ADJUDICATOR, DOC_AGENT, DOC_TOP_K, MAX_DOC_TOOL_ROUNDS, MAX_EVIDENCE_DOCS,
+                     MAX_WEB_SEARCHES, ROUTER, VERIFIER_CLAUDE, VERIFIER_LOCAL, VERSIONS, WEB_AGENT,
+                     PipelineVersion)
+from .llm import call_parsed, call_structured, call_text, call_tools
+from .rag.store import get_store
+from .state import Evidence, ResearchState
 from .tracing import trace_node
 
 
-def prompts(state: ResearchState):
-    return importlib.import_module(f"app.prompts.{state.get('version', 'v2')}")
+def version(state: ResearchState) -> PipelineVersion:
+    return VERSIONS[state.get("version", "base")]
 
 
-def version(state: ResearchState) -> config.PipelineVersion:
-    return config.VERSIONS[state.get("version", "v2")]
+# ---------------- 스키마 (구조화 출력) ----------------
+
+class Route(BaseModel):
+    route: Literal["docs", "web", "both", "none"]
+    reason: str
+    doc_query: str = ""
+    web_query: str = ""
 
 
-def checklist_text(state: ResearchState) -> str:
-    items = [p for points in state.get("must_cover", []) for p in points]
-    return "\n".join(f"- {p}" for p in items)
+class ClaimOut(BaseModel):
+    text: str
+    evidence_ids: list[str] = Field(default_factory=list)
 
 
-# ---------- Planner ----------
-class Plan(BaseModel):
-    sub_questions: list[str] = Field(description="조사할 하위 질문 3~5개")
+class Answer(BaseModel):
+    answer: str
+    claims: list[ClaimOut] = Field(default_factory=list)
+    abstained: bool = False
 
 
-class SubQuestion(BaseModel):
-    question: str
-    must_cover: list[str] = Field(description="이 하위 질문에서 좋은 답이 반드시 다뤄야 할 구체적 포인트 1~3개")
+class Verdict(BaseModel):
+    claim_index: int
+    supported: bool
+    reason: str = ""
 
 
-class PlanWithChecklist(BaseModel):
-    sub_questions: list[SubQuestion] = Field(description="조사할 하위 질문 3~5개")
+class Verdicts(BaseModel):
+    verdicts: list[Verdict] = Field(default_factory=list)
 
 
-class KeyPoint(BaseModel):
-    point: str = Field(description="좋은 답이 반드시 다뤄야 할 구체적 포인트")
-    sub_question_index: int = Field(description="이 포인트의 근거를 찾을 하위 질문 번호 (1부터)")
+# ---------------- Router ----------------
+
+@trace_node("router")
+def router(state: ResearchState) -> dict:
+    catalog = "\n".join(f"- {d}" for d in get_store().catalog(state.get("grade", ADMIN)))
+    r, usage = call_parsed("router", ROUTER, prompts.ROUTER.format(catalog=catalog),
+                           f"질문: {state['question']}", Route)
+    return {"route": r.route, "route_reason": r.reason,
+            "doc_query": r.doc_query or state["question"], "web_query": r.web_query or state["question"],
+            "revisions": 0, "usage": usage}
 
 
-class PlanRanked(BaseModel):
-    sub_questions: list[str] = Field(description="조사할 하위 질문 3~5개")
-    key_points: list[KeyPoint] = Field(description="중요도 높은 순서로 6~8개")
+def route_after_router(state: ResearchState) -> list[str]:
+    return {"docs": ["doc_retriever"], "web": ["web_researcher"],
+            "both": ["doc_retriever", "web_researcher"]}.get(state["route"], ["answerer"])
 
 
-@trace_node("planner")
-def planner(state: ResearchState) -> dict:
-    if version(state).ranked_checklist:
-        plan, usage = call_parsed(
-            "planner", config.PLANNER, prompts(state).PLANNER,
-            f"질문: {state['question']}", PlanRanked,
-        )
-        subs = plan.sub_questions[:5]
-        must: list[list[str]] = [[] for _ in subs]
-        for kp in plan.key_points[:config.MAX_KEY_POINTS]:
-            idx = min(max(kp.sub_question_index, 1), len(subs)) - 1  # 범위를 벗어난 번호는 가까운 쪽으로
-            must[idx].append(kp.point)
-        return {"plan": subs, "must_cover": must, "usage": usage}
-    if version(state).checklist:
-        plan, usage = call_parsed(
-            "planner", config.PLANNER, prompts(state).PLANNER,
-            f"질문: {state['question']}", PlanWithChecklist,
-        )
-        subs = plan.sub_questions[:5]
-        return {"plan": [s.question for s in subs], "must_cover": [s.must_cover[:3] for s in subs],
-                "usage": usage}
-    plan, usage = call_parsed(
-        "planner", config.PLANNER, prompts(state).PLANNER,
-        f"질문: {state['question']}", Plan,
-    )
-    return {"plan": plan.sub_questions[:5], "usage": usage}
+# ---------------- DocRetriever (Tool Calling + 벡터DB) ----------------
+
+SEARCH_DOCS_TOOL = {
+    "name": "search_docs",
+    "description": "내부 교통 문서 벡터DB에서 질문과 비슷한 청크를 찾는다. 결과마다 청크 번호 [D번호], 문서명, 유사도, 본문을 돌려준다.",
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "query": {"type": "string", "description": "한국어 검색어"},
+            "k": {"type": "integer", "description": f"돌려받을 청크 수 (1~8, 기본 {DOC_TOP_K})"},
+        },
+        "required": ["query"],
+    },
+}
 
 
-# ---------- Researcher ----------
-def _web_search_tool(tool_type: str = "web_search_20260318") -> dict:
-    return {"type": tool_type, "name": "web_search",
-            "max_uses": config.MAX_SEARCHES_PER_QUESTION}
+@trace_node("doc_retriever")
+def doc_retriever(state: ResearchState) -> dict:
+    store = get_store()
+    found: dict[int, tuple] = {}
+
+    def handler(name: str, args: dict) -> str:
+        if name != "search_docs":
+            raise ValueError(f"알 수 없는 도구: {name}")
+        k = max(1, min(int(args.get("k") or DOC_TOP_K), 8))
+        hits = store.search(str(args["query"]), k, max_level=state.get("grade", ADMIN))
+        for c, s in hits:
+            if c.id not in found or found[c.id][1] < s:
+                found[c.id] = (c, s)
+        return "\n\n".join(f"[D{c.id}] (문서: {c.doc}, 유사도 {s:.3f})\n{c.text}" for c, s in hits)
+
+    user = f"질문: {state['question']}\n첫 검색어: {state.get('doc_query') or state['question']}"
+    _, usage, calls = call_tools("doc_retriever", DOC_AGENT, prompts.DOC_AGENT.format(rounds=MAX_DOC_TOOL_ROUNDS),
+                                 user, [SEARCH_DOCS_TOOL], handler, max_rounds=MAX_DOC_TOOL_ROUNDS)
+    best = sorted(found.values(), key=lambda x: -x[1])[:MAX_EVIDENCE_DOCS]
+    evidence: list[Evidence] = [
+        {"id": f"D{c.id}", "kind": "doc", "source": c.doc, "title": c.doc, "text": c.text} for c, _ in best
+    ]
+    return {"evidence": evidence, "usage": usage,
+            "tool_calls": [{"tool": n, "input": i} for n, i in calls]}
 
 
-def _research_one(system: str, question: str, sub_q: str, points: list[str] | None = None,
-                  tool_type: str = "web_search_20260318"):
-    focus = ""
-    if points:
-        focus = ("꼭 확인할 포인트 (각 포인트마다 근거를 찾으세요):\n"
-                 + "\n".join(f"- {p}" for p in points) + "\n\n")
-    resp, usage, blocks = call_text(
-        "researcher", config.RESEARCHER, system,
-        [{"role": "user", "content": f"원래 질문: {question}\n하위 질문: {sub_q}\n\n{focus}"
-                                     "웹에서 자료를 찾아 요약하세요. 요약은 핵심 사실 위주로 250단어 이내로 쓰세요.\n"
-                                     "web_search 도구 입력은 반드시 {\"query\": \"검색어\"} 형태로만 보내세요."}],
-        tools=[_web_search_tool(tool_type)],
-    )
-    found: list[tuple[str, str]] = []
+# ---------------- WebResearcher (서버 웹 검색, 인용 원문 보존) ----------------
+
+def web_evidence(blocks) -> list[Evidence]:
+    """text 블록의 citation(웹 페이지에서 인용된 원문)을 근거 단위로 만든다. 같은 (URL, 원문)은 하나로 합친다."""
+    out: list[Evidence] = []
+    seen: dict[tuple[str, str], str] = {}
     for b in blocks:
-        btype = getattr(b, "type", None)
-        if btype == "web_search_tool_result" and isinstance(getattr(b, "content", None), list):
-            for r in b.content:
-                url = getattr(r, "url", None)
-                if url:
-                    found.append((getattr(r, "title", "") or url, url))
-        if btype == "text":
-            for c in getattr(b, "citations", None) or []:
-                url = getattr(c, "url", None)
-                if url:
-                    found.append((getattr(c, "title", "") or url, url))
-    summary = "\n".join(getattr(b, "text", "") for b in blocks if getattr(b, "type", None) == "text").strip()
-    return sub_q, summary or text_of(resp), found, usage
-
-
-@trace_node("researcher")
-def researcher(state: ResearchState) -> dict:
-    system = prompts(state).RESEARCHER
-    plan = state["plan"]
-    with ThreadPoolExecutor(max_workers=min(4, len(plan) or 1)) as pool:
-        # 스레드에서도 같은 트레이스에 기록되도록 컨텍스트를 복사한다
-        must = state.get("must_cover") or [[] for _ in plan]
-        tool_type = version(state).search_tool
-        futures = [pool.submit(contextvars.copy_context().run, _research_one, system, state["question"], q, pts,
-                               tool_type)
-                   for q, pts in zip(plan, must)]
-        results = [f.result() for f in futures]
-
-    sources: list[Source] = []
-    by_url: dict[str, int] = {}
-    notes: list[Note] = []
-    usage: list[dict] = []
-    for sub_q, summary, found, u in results:
-        ids: list[int] = []
-        for title, url in found:
-            if url not in by_url:
-                by_url[url] = len(sources) + 1
-                sources.append({"id": by_url[url], "title": title, "url": url})
-            if by_url[url] not in ids:
-                ids.append(by_url[url])
-        notes.append({"sub_question": sub_q, "summary": summary, "source_ids": ids[:8]})
-        usage.extend(u)
-    return {"notes": notes, "sources": sources, "usage": usage}
-
-
-def format_notes(state: ResearchState) -> str:
-    parts = []
-    for i, n in enumerate(state.get("notes", []), 1):
-        refs = ", ".join(f"[{s}]" for s in n["source_ids"]) or "(출처 없음)"
-        parts.append(f"### 노트 {i}: {n['sub_question']}\n관련 출처: {refs}\n{n['summary']}")
-    src = "\n".join(f"[{s['id']}] {s['title']} - {s['url']}" for s in state.get("sources", []))
-    return "\n\n".join(parts) + f"\n\n### 출처 목록\n{src}"
-
-
-# ---------- Writer ----------
-@trace_node("writer")
-def writer(state: ResearchState) -> dict:
-    user = (f"질문: {state['question']}\n\n{format_notes(state)}"
-            f"\n\n분량: 본문 {version(state).report_words}단어 이내.")
-    if version(state).checklist:
-        user += f"\n\n### 꼭 다룰 포인트\n{checklist_text(state)}"
-    if state.get("critique") and not state["critique"].get("passed"):
-        missing = state["critique"].get("missing_points") or []
-        if missing:
-            user += "\n\n### 빠진 포인트 (반드시 추가)\n" + "\n".join(f"- {p}" for p in missing)
-        user += (f"\n\n### 이전 초안\n{state['draft']}\n\n### 검토 의견\n{state['critique']['feedback']}"
-                 "\n\n검토 의견을 반영해 리포트 전체를 다시 쓰세요.")
-    resp, usage, _ = call_text("writer", config.WRITER, prompts(state).WRITER,
-                               [{"role": "user", "content": user}])
-    revisions = state.get("revisions", 0) + (1 if state.get("draft") else 0)
-    return {"draft": text_of(resp), "revisions": revisions, "usage": usage}
-
-
-# ---------- Critic ----------
-class Critique(BaseModel):
-    coverage: int = Field(ge=1, le=5)
-    accuracy: int = Field(ge=1, le=5)
-    citation: int = Field(ge=1, le=5)
-    structure: int = Field(ge=1, le=5)
-    passed: bool
-    feedback: str
-
-
-class CritiqueWithChecklist(Critique):
-    missing_points: list[str] = Field(description="'꼭 다룰 포인트' 중 리포트가 다루지 않은 것")
-
-
-@trace_node("critic")
-def critic(state: ResearchState) -> dict:
-    user = (f"질문: {state['question']}\n\n## 조사 노트\n{format_notes(state)}\n\n"
-            f"## 검토할 리포트\n{state['draft']}")
-    schema = Critique
-    if version(state).checklist:
-        user += f"\n\n## 꼭 다룰 포인트\n{checklist_text(state)}"
-        schema = CritiqueWithChecklist
-    c, usage = call_parsed("critic", config.CRITIC, prompts(state).CRITIC, user, schema)
-    scores = [c.coverage, c.accuracy, c.citation, c.structure]
-    passed = c.passed and min(scores) >= config.CRITIC_PASS_SCORE
-    critique = {**c.model_dump(), "passed": passed, "avg": sum(scores) / 4,
-                "revision": state.get("revisions", 0)}
-    out: dict = {"critique": critique, "critiques": [critique], "usage": usage}
-    if state.get("first_pass") is None:
-        out["first_pass"] = passed
+        if getattr(b, "type", None) != "text":
+            continue
+        for c in getattr(b, "citations", None) or []:
+            url = getattr(c, "url", None)
+            cited = (getattr(c, "cited_text", "") or "").strip()
+            if not url or not cited:
+                continue
+            key = (url, cited)
+            if key in seen:
+                continue
+            eid = f"W{len(out) + 1}"
+            seen[key] = eid
+            out.append({"id": eid, "kind": "web", "source": url,
+                        "title": getattr(c, "title", "") or url, "text": cited})
     return out
+
+
+@trace_node("web_researcher")
+def web_researcher(state: ResearchState) -> dict:
+    tools = [{"type": "web_search_20250305", "name": "web_search", "max_uses": MAX_WEB_SEARCHES}]
+    user = f"질문: {state['question']}\n검색어 후보: {state.get('web_query') or state['question']}"
+    _, usage, blocks = call_text("web_researcher", WEB_AGENT, prompts.WEB_AGENT,
+                                 [{"role": "user", "content": user}], tools=tools)
+    return {"evidence": web_evidence(blocks), "usage": usage}
+
+
+# ---------------- Answerer ----------------
+
+def format_evidence(evidence: list[Evidence]) -> str:
+    if not evidence:
+        return "(근거 없음)"
+    parts = []
+    for e in evidence:
+        head = f"[{e['id']}] 문서: {e['source']}" if e["kind"] == "doc" else f"[{e['id']}] 웹: {e['title']} ({e['source']})"
+        parts.append(f"{head}\n{e['text']}")
+    return "\n\n".join(parts)
+
+
+def claims_from_text(answer: str) -> list[dict]:
+    """주장 목록이 비었을 때 답변 문장마다 하나씩 주장을 만든다. 근거 번호가 없는 문장은 근거 없음으로 걸린다."""
+    sentences = [x.strip() for x in re.split(r"(?<=[.!?。])\s+|\n+", answer) if x.strip()]
+    return [{"text": x, "evidence_ids": re.findall(r"\[([DW]\d+)\]", x)} for x in sentences[:8]]
+
+
+@trace_node("answerer")
+def answerer(state: ResearchState) -> dict:
+    v = version(state)
+    if state.get("answer_model"):
+        v = replace(v, answer_model=state["answer_model"])
+    system = prompts.ANSWER_V2 if v.answer_prompt == "v2" else prompts.ANSWER_V1
+    user = f"## 질문\n{state['question']}\n\n## 근거\n{format_evidence(state.get('evidence', []))}"
+    revisions = state.get("revisions", 0)
+    if state.get("feedback"):
+        user += f"\n\n## 이전 답변\n{state.get('answer', '')}" + prompts.ANSWER_REVISE.format(feedback=state["feedback"])
+        revisions += 1
+    a, usage = call_structured("answerer", v.answerer(), system, user, Answer)
+    # 작은 모델은 답변 본문 뒤에 주장 목록을 글로 덧붙이곤 한다. 잘라 내고, 목록이 비었으면 문장에서 뽑는다.
+    answer = re.split(r"\n?\s*claims\s*:", a.answer, maxsplit=1)[0].strip()
+    claims = [c.model_dump() for c in a.claims]
+    if not claims and not a.abstained:
+        claims = claims_from_text(answer)
+    return {"answer": answer, "claims": claims, "abstained": a.abstained,
+            "revisions": revisions, "feedback": "", "usage": usage}
+
+
+# ---------------- Verifiers (Llama ∥ Haiku) + Adjudicator ----------------
+
+def claims_with_evidence(state: ResearchState, indices: list[int] | None = None) -> str:
+    by_id = {e["id"]: e for e in state.get("evidence", [])}
+    lines = []
+    for i, c in enumerate(state.get("claims", [])):
+        if indices is not None and i not in indices:
+            continue
+        ev = "\n".join(f"    [{eid}] {by_id[eid]['text']}" if eid in by_id else f"    [{eid}] (근거 목록에 없는 번호)"
+                       for eid in c["evidence_ids"]) or "    (붙은 근거 없음)"
+        lines.append(f"주장 {i}: {c['text']}\n  붙은 근거:\n{ev}")
+    return "\n\n".join(lines)
+
+
+def _normalize(verdicts: Verdicts, n: int) -> dict[int, dict]:
+    """claim_index 범위 밖·중복을 정리한다. 판정이 빠진 주장은 None으로 둔다."""
+    out: dict[int, dict] = {}
+    for v in verdicts.verdicts:
+        if 0 <= v.claim_index < n and v.claim_index not in out:
+            out[v.claim_index] = {"supported": v.supported, "reason": v.reason}
+    return {i: out.get(i) for i in range(n)}
+
+
+def _run_verifier(name: str, cfg, user: str, n: int):
+    try:
+        v, usage = call_structured(name, cfg, prompts.VERIFIER, user, Verdicts)
+        return _normalize(v, n), usage, None
+    except Exception as e:  # noqa: BLE001 - 한 검증자가 실패해도 다른 검증자로 진행한다
+        return {i: None for i in range(n)}, [], repr(e)
+
+
+@trace_node("verifiers")
+def verifiers(state: ResearchState) -> dict:
+    claims = state.get("claims", [])
+    n = len(claims)
+    if n == 0:
+        return {"verdicts": [{"round": state.get("revisions", 0), "llama": {}, "haiku": {}, "final": {},
+                              "disputed": [], "errors": {}}], "unsupported": []}
+    user = f"## 질문\n{state['question']}\n\n## 판정할 주장\n{claims_with_evidence(state)}"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = {name: pool.submit(contextvars.copy_context().run, _run_verifier, name, cfg, user, n)
+                for name, cfg in (("llama", VERIFIER_LOCAL), ("haiku", VERIFIER_CLAUDE))}
+        results = {k: f.result() for k, f in jobs.items()}
+    usage = results["llama"][1] + results["haiku"][1]
+    llama, haiku = results["llama"][0], results["haiku"][0]
+
+    final: dict[int, dict] = {}
+    disputed: list[int] = []
+    for i in range(n):
+        a, b = llama.get(i), haiku.get(i)
+        if a is not None and b is not None and a["supported"] == b["supported"]:
+            final[i] = {"supported": a["supported"], "by": "agree"}
+        else:
+            disputed.append(i)
+
+    if disputed:
+        user2 = f"## 질문\n{state['question']}\n\n## 판정할 주장\n{claims_with_evidence(state, disputed)}\n\n" \
+                "## 두 검증자의 판정\n" + json.dumps(
+                    {i: {"llama": llama.get(i), "haiku": haiku.get(i)} for i in disputed}, ensure_ascii=False)
+        adj, u2 = call_parsed("adjudicator", ADJUDICATOR, prompts.ADJUDICATOR, user2, Verdicts)
+        usage += u2
+        decided = _normalize(adj, n)
+        for i in disputed:
+            d = decided.get(i)
+            final[i] = {"supported": bool(d and d["supported"]), "by": "adjudicator",
+                        "reason": (d or {}).get("reason", "판정 없음")}
+
+    unsupported = [i for i in range(n) if not final[i]["supported"]]
+    record = {"round": state.get("revisions", 0), "llama": llama, "haiku": haiku, "final": final,
+              "disputed": disputed, "errors": {k: r[2] for k, r in results.items() if r[2]}}
+    feedback = ""
+    if unsupported:
+        reasons = []
+        for i in unsupported:
+            why = (haiku.get(i) or llama.get(i) or {}).get("reason", "")
+            if final[i].get("by") == "adjudicator":
+                why = final[i].get("reason", why)
+            reasons.append(f"- 주장 {i}: {claims[i]['text']} → {why}")
+        feedback = "\n".join(reasons)
+    return {"verdicts": [record], "unsupported": unsupported, "feedback": feedback, "usage": usage}
+
+
+def route_after_answer(state: ResearchState) -> str:
+    return "verifiers" if version(state).verify else "end"
+
+
+def route_after_verify(state: ResearchState) -> str:
+    if state.get("unsupported") and state.get("revisions", 0) < version(state).max_revisions:
+        return "revise"
+    return "end"
