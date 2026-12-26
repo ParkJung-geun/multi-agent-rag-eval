@@ -38,12 +38,19 @@ class PipelineVersion:
     name: str
     critic_loop: bool  # False면 Critic은 점수만 매기고 되돌리지 않는다
     max_revisions: int
+    checklist: bool = False  # Planner가 '꼭 다룰 포인트'를 만들고 Researcher·Writer·Critic이 공유
+    report_words: int = 900
+    ranked_checklist: bool = False  # v3.1: 체크리스트를 중요도 순 최대 8개로 제한
 
 
 VERSIONS = {
     "v1": PipelineVersion("v1", critic_loop=False, max_revisions=0),
     "v2": PipelineVersion("v2", critic_loop=True, max_revisions=1),
+    "v3": PipelineVersion("v3", critic_loop=True, max_revisions=1, checklist=True, report_words=1300),
+    "v3_1": PipelineVersion("v3_1", critic_loop=True, max_revisions=1, checklist=True, report_words=1300,
+                            ranked_checklist=True),
 }
+MAX_KEY_POINTS = 8
 
 
 def cost_usd(model: str, input_tokens: int, output_tokens: int, searches: int = 0) -> float:

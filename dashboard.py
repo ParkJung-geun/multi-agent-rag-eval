@@ -22,7 +22,7 @@ st.set_page_config(page_title="멀티 에이전트 리서치 · Eval 대시보�
 st.title("멀티 에이전트 리서치 리포트 · 트레이싱 · 평가")
 st.caption("LangGraph 상태 그래프 (Planner → Researcher → Writer ⇄ Critic) · Claude Haiku 5.5 + Sonnet 5.6 · 로컬 JSONL 트레이스 · 정량 Eval")
 
-tab_run, tab_trace, tab_eval, tab_arch = st.tabs(["① 에이전트 실행", "② 트레이스 뷰어", "③ 평가 결과 (v1 vs v2)", "④ 아키텍처"])
+tab_run, tab_trace, tab_eval, tab_arch = st.tabs(["① 에이전트 실행", "② 트레이스 뷰어", "③ 평가 결과 (버전 비교)", "④ 아키텍처"])
 
 
 # ---------------- ① 실행 ----------------
@@ -56,8 +56,8 @@ with tab_run:
     has_key = bool(os.getenv("ANTHROPIC_API_KEY"))
     with st.form("run"):
         q = st.text_input("질문", value="소형 언어모델(SLM)이 온디바이스 AI에서 주목받는 이유와 한계는 무엇인가?")
-        version = st.radio("파이프라인 버전", ["v2", "v1"], horizontal=True,
-                           help="v1: 기준선 프롬프트, Critic 루프 없음 / v2: 개선 프롬프트 + Critic 수정 루프")
+        version = st.radio("파이프라인 버전", ["v3_1", "v3", "v2", "v1"], horizontal=True,
+                           help="v1: 기준선, Critic 루프 없음 / v2: 인용·근거 규칙 + Critic 수정 / v3: v2 + 꼭 다룰 포인트 체크리스트 / v3_1: 체크리스트 중요도 순 6~8개")
         submitted = st.form_submit_button("실행", type="primary", disabled=not has_key)
     if not has_key:
         st.info("ANTHROPIC_API_KEY가 없어 실행은 꺼져 있습니다. 저장된 결과는 아래에서 볼 수 있습니다.")
@@ -137,33 +137,38 @@ def load_eval(v: str) -> pd.DataFrame | None:
 
 
 with tab_eval:
-    d1, d2 = load_eval("v1"), load_eval("v2")
-    if d1 is None or d2 is None:
-        st.info("reports/eval_v1.jsonl, eval_v2.jsonl이 필요합니다. `python -m eval.run_eval --version v1` 등으로 생성하세요.")
+    data = {v: d for v in ("v1", "v2", "v3", "v3_1") if (d := load_eval(v)) is not None}
+    if "v1" not in data or len(data) < 2:
+        st.info("reports/eval_v1.jsonl과 비교할 버전 결과가 필요합니다. `python -m eval.run_eval --version v1` 등으로 생성하세요.")
     else:
+        vers = list(data)
+        latest = vers[-1]
         quality = ["coverage", "faithfulness", "citation_rate"]  # 같은 judge·규칙으로 채점한 지표만 비교
-        means = pd.DataFrame({"v1": d1[quality].mean(), "v2": d2[quality].mean()})
+        means = pd.DataFrame({v: d[quality].mean() for v, d in data.items()})
         cols = st.columns(len(quality))
         for col, k in zip(cols, quality):
-            col.metric(k, f"{means.loc[k, 'v2']:.2f}", f"{means.loc[k, 'v2'] - means.loc[k, 'v1']:+.2f} vs v1")
+            col.metric(f"{k} ({latest})", f"{means.loc[k, latest]:.2f}", f"{means.loc[k, latest] - means.loc[k, 'v1']:+.2f} vs v1")
         long = means.reset_index(names="metric").melt("metric", var_name="version", value_name="score")
-        st.markdown(f"#### 품질 지표 평균 (문항 {len(d1)} / {len(d2)}개)")
+        st.markdown(f"#### 품질 지표 평균 ({' / '.join(f'{v} {len(d)}문항' for v, d in data.items())})")
+        palette = {"v1": "#9aa5b1", "v2": "#93c5fd", "v3": "#60a5fa", "v3_1": "#2563eb"}
         st.altair_chart(alt.Chart(long).mark_bar().encode(
             x=alt.X("metric:N", title=None, sort=quality), xOffset="version:N",
             y=alt.Y("score:Q", scale=alt.Scale(domain=[0, 1]), title="점수 (0~1)"),
-            color=alt.Color("version:N", scale=alt.Scale(range=["#9aa5b1", "#2563eb"])),
+            color=alt.Color("version:N", scale=alt.Scale(domain=vers, range=[palette[v] for v in vers])),
             tooltip=["metric", "version", alt.Tooltip("score:Q", format=".3f")],
         ).properties(height=320), width="stretch")
-        st.caption(f"참고(버전 간 비교 제외 — v2 Critic이 더 엄격): Critic 첫 통과율 v1 {d1['critic_pass_at_1'].mean():.2f} / v2 {d2['critic_pass_at_1'].mean():.2f}, "
-                   f"Critic 평균 v1 {d1['critic_avg'].mean():.2f} / v2 {d2['critic_avg'].mean():.2f}")
+        st.caption("참고(버전 간 비교 제외 — Critic 프롬프트가 버전마다 다름): Critic 첫 통과율 "
+                   + " / ".join(f"{v} {d['critic_pass_at_1'].mean():.2f}" for v, d in data.items()))
         st.markdown("#### 운영 지표 (LLMOps)")
         ops = ["latency_s", "total_tokens", "cost_usd", "revisions", "invalid_citations"]
-        opsdf = pd.DataFrame({"v1 평균": d1[ops].mean(), "v2 평균": d2[ops].mean()}).round(4)
-        opsdf.loc["cost_usd 합계"] = [round(d1["cost_usd"].sum(), 4), round(d2["cost_usd"].sum(), 4)]
+        opsdf = pd.DataFrame({f"{v} 평균": d[ops].mean() for v, d in data.items()}).round(4)
+        opsdf.loc["cost_usd 합계"] = [round(d["cost_usd"].sum(), 4) for d in data.values()]
         st.dataframe(opsdf.rename_axis("지표").reset_index(), hide_index=True, width="stretch")
-        st.markdown("#### 문항별 점수")
-        merged = d1[["id", "coverage", "faithfulness", "citation_rate"]].merge(
-            d2[["id", "coverage", "faithfulness", "citation_rate", "revisions"]], on="id", suffixes=("_v1", "_v2"))
+        st.markdown("#### 문항별 coverage / citation_rate")
+        merged = None
+        for v, d in data.items():
+            part = d[["id", "coverage", "citation_rate"]].rename(columns={"coverage": f"coverage_{v}", "citation_rate": f"citation_{v}"})
+            merged = part if merged is None else merged.merge(part, on="id", how="outer")
         st.dataframe(merged, hide_index=True, width="stretch")
         cmp = REPORTS / "comparison.md"
         if cmp.exists():
@@ -182,7 +187,7 @@ digraph G {
   node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=13, margin="0.12,0.06", fillcolor="#eef2ff", color="#6366f1"];
   start [label="START", shape=circle, fillcolor="#e5e7eb", color="#9ca3af"];
   end [label="END", shape=doublecircle, fillcolor="#e5e7eb", color="#9ca3af"];
-  planner [label="Planner\\nHaiku 5.5 · low\\n하위 질문 분해"];
+  planner [label="Planner\\nHaiku 5.5 · low\\n하위 질문 + 체크리스트(v3)"];
   researcher [label="Researcher ×N (병렬)\\nHaiku 5.5 · low\\nweb_search"];
   writer [label="Writer\\nSonnet 5.6 · medium\\n출처 표기 리포트"];
   critic [label="Critic\\nSonnet 5.6 · medium\\n루브릭 채점"];
@@ -212,6 +217,8 @@ digraph G {
         st.dataframe(pd.DataFrame([
             {"버전": "v1", "프롬프트": "기준선(단순 지시)", "Critic 루프": "없음"},
             {"버전": "v2", "프롬프트": "측면 점검·문단별 인용·근거 없는 주장 금지", "Critic 루프": "최대 1회 수정"},
+            {"버전": "v3", "프롬프트": "v2 + 꼭 다룰 포인트 체크리스트 공유, 1300단어", "Critic 루프": "최대 1회 (누락 포인트 우선)"},
+            {"버전": "v3_1", "프롬프트": "체크리스트 중요도 순 6~8개, 포인트 중심 섹션", "Critic 루프": "최대 1회 (누락 포인트 우선)"},
         ]), hide_index=True, width="stretch")
         st.markdown("#### 단가 (1M 토큰당)")
         st.dataframe(pd.DataFrame([{"모델": m, "input $": p[0], "output $": p[1]} for m, p in config.PRICES.items()]),

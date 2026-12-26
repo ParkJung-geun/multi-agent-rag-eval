@@ -8,7 +8,8 @@ import pytest
 
 from app import llm, tracing
 from app.graph import build_graph, route_after_critic, run
-from app.nodes import Critique, Plan
+from app.nodes import (Critique, CritiqueWithChecklist, KeyPoint, Plan, PlanRanked, PlanWithChecklist,
+                       SubQuestion)
 from eval.evaluators import Judgement, citation_metrics
 
 REPORT = """# 제목
@@ -54,10 +55,17 @@ class FakeMessages:
         fmt = kw["output_format"]
         if fmt is Plan:
             out = Plan(sub_questions=["하위1", "하위2", "하위3"])
-        elif fmt is Critique:
+        elif fmt is PlanRanked:
+            out = PlanRanked(sub_questions=["하위1", "하위2", "하위3"],
+                             key_points=[KeyPoint(point=f"포인트{i}", sub_question_index=(i % 4) + 1) for i in range(10)])
+        elif fmt is PlanWithChecklist:
+            out = PlanWithChecklist(sub_questions=[SubQuestion(question=f"하위{i}", must_cover=[f"포인트{i}"])
+                                                   for i in range(1, 4)])
+        elif fmt in (Critique, CritiqueWithChecklist):
             ok = self.critic_passes.pop(0) if self.critic_passes else True
             s = 5 if ok else 3
-            out = Critique(coverage=s, accuracy=s, citation=s, structure=s, passed=ok, feedback="고칠 점")
+            extra = {"missing_points": [] if ok else ["포인트2"]} if fmt is CritiqueWithChecklist else {}
+            out = fmt(coverage=s, accuracy=s, citation=s, structure=s, passed=ok, feedback="고칠 점", **extra)
         elif fmt is Judgement:
             out = Judgement(key_points=[], claims_total=4, claims_supported=3, unsupported_examples=[])
         return NS(parsed_output=out, stop_reason="end_turn", usage=usage(), model=kw["model"], content=[])
@@ -167,3 +175,36 @@ def test_tool_errors_are_detected():
     resp = NS(content=[NS(type="web_search_tool_result", content=NS(error_code="invalid_tool_input")),
                        NS(type="web_search_tool_result", content=[NS(url="u", title="t")])])
     assert llm.tool_errors(resp) == ["invalid_tool_input"]
+
+
+def test_v3_checklist_flows_to_all_agents():
+    client = fake_client([False, True])
+    llm.set_client(client)
+    state, _ = run("질문", version="v3")
+    assert state["must_cover"] == [["포인트1"], ["포인트2"], ["포인트3"]]
+    calls = client.beta.messages.calls
+    research = [c for c in calls if c.get("tools")]
+    assert all("꼭 확인할 포인트" in c["messages"][0]["content"] for c in research)
+    writers = [c for c in calls if c["model"] == "claude-sonnet-5-6" and "output_format" not in c]
+    assert "꼭 다룰 포인트" in writers[0]["messages"][0]["content"]
+    assert "1300단어" in writers[0]["messages"][0]["content"]
+    assert "빠진 포인트 (반드시 추가)" in writers[1]["messages"][0]["content"]  # 수정 시 Critic의 누락 목록 반영
+    assert state["critique"]["passed"] and state["revisions"] == 1
+
+
+def test_v2_prompt_unchanged_by_v3():
+    client = fake_client([True])
+    llm.set_client(client)
+    run("질문", version="v2")
+    writer = [c for c in client.beta.messages.calls if c["model"] == "claude-sonnet-5-6" and "output_format" not in c][0]
+    assert "900단어" in writer["messages"][0]["content"] and "꼭 다룰 포인트" not in writer["messages"][0]["content"]
+
+
+def test_v3_1_caps_checklist_and_routes_points():
+    llm.set_client(fake_client([True]))
+    state, _ = run("질문", version="v3_1")
+    flat = [p for ps in state["must_cover"] for p in ps]
+    assert sorted(flat) == [f"포인트{i}" for i in range(8)]  # 중요도 상위 8개만 남는다
+    assert len(state["must_cover"]) == 3  # 하위 질문 수와 같다
+    # sub_question_index 4는 범위를 벗어나므로 마지막 하위 질문으로 간다
+    assert "포인트3" in state["must_cover"][2]

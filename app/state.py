@@ -21,6 +21,7 @@ class ResearchState(TypedDict, total=False):
     question: str
     version: str
     plan: list[str]
+    must_cover: list[list[str]]  # v3: 하위 질문별로 꼭 다룰 포인트 (plan과 같은 순서)
     notes: list[Note]
     sources: list[Source]
     draft: str

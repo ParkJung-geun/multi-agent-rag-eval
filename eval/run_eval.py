@@ -1,7 +1,7 @@
 """로컬 평가 러너.
 
     python -m eval.run_eval --version v1 [--limit 3]
-    python -m eval.run_eval --compare v1 v2
+    python -m eval.run_eval --compare v1 v2 [v3]
 """
 from __future__ import annotations
 
@@ -114,19 +114,37 @@ def load_rows(version: str) -> list[dict]:
     return [json.loads(l) for l in path.read_text(encoding="utf-8").splitlines() if l.strip()]
 
 
-def compare(a: str, b: str) -> Path:
-    ra, rb = aggregate(load_rows(a)), aggregate(load_rows(b))
-    lines = [f"# {a} → {b} 비교", "", f"| 지표 | {a} | {b} | 변화 | 판정 |", "|---|---|---|---|---|"]
+def _verdict(k: str, diff: float) -> str:
+    if diff == 0:
+        return "동일"
+    better = (diff < 0) if k in LOWER_IS_BETTER else (diff > 0)
+    return "개선" if better else "악화"
+
+
+def compare(*versions: str) -> Path:
+    """여러 버전을 비교한다. 첫 버전 대비 변화와 직전 버전 대비 변화를 함께 적는다."""
+    aggs = {v: aggregate(load_rows(v)) for v in versions}
+    first, last = versions[0], versions[-1]
+    prev = versions[-2] if len(versions) > 2 else None
+    head = f"| 지표 | " + " | ".join(versions) + f" | {last}−{first} |"
+    sep = "|---|" + "---|" * len(versions) + "---|"
+    if prev:
+        head += f" {last}−{prev} |"
+        sep += "---|"
+    lines = [f"# {' → '.join(versions)} 비교", "", head, sep]
     for k in QUALITY + OPS + ["total_cost_usd"]:
-        va, vb = ra.get(k), rb.get(k)
-        if va is None or vb is None:
-            lines.append(f"| {k} | {va} | {vb} | - | - |")
+        vals = [aggs[v].get(k) for v in versions]
+        cells = " | ".join(str(x) for x in vals)
+        if None in vals:
+            lines.append(f"| {k} | {cells} | - |" + (" - |" if prev else ""))
             continue
-        diff = round(vb - va, 3)
-        better = (diff < 0) if k in LOWER_IS_BETTER else (diff > 0)
-        verdict = "개선" if better else ("동일" if diff == 0 else "악화")
-        lines.append(f"| {k} | {va} | {vb} | {diff:+} | {verdict} |")
-    lines += ["", "> critic_* 지표는 버전마다 Critic 프롬프트가 달라(v2가 더 엄격) 버전 간 직접 비교용이 아니라 참고용입니다.",
+        d1 = round(vals[-1] - vals[0], 3)
+        row = f"| {k} | {cells} | {d1:+} {_verdict(k, d1)} |"
+        if prev:
+            d2 = round(vals[-1] - vals[-2], 3)
+            row += f" {d2:+} {_verdict(k, d2)} |"
+        lines.append(row)
+    lines += ["", "> critic_* 지표는 버전마다 Critic 프롬프트가 달라 버전 간 직접 비교용이 아니라 참고용입니다.",
               "> 버전 간 비교는 같은 judge로 채점한 coverage·faithfulness·citation_rate와 운영 지표를 기준으로 합니다."]
     path = REPORTS / "comparison.md"
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -135,8 +153,8 @@ def compare(a: str, b: str) -> Path:
 
 def main() -> int:
     p = argparse.ArgumentParser()
-    p.add_argument("--version", choices=["v1", "v2"])
-    p.add_argument("--compare", nargs=2, metavar=("A", "B"))
+    p.add_argument("--version", choices=["v1", "v2", "v3", "v3_1"])
+    p.add_argument("--compare", nargs="+", metavar="VERSION")
     p.add_argument("--limit", type=int)
     p.add_argument("--workers", type=int, default=3)
     args = p.parse_args()
