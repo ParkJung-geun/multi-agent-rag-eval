@@ -160,6 +160,7 @@ def main() -> int:
     p.add_argument("--compare", nargs="+", metavar="VERSION")
     p.add_argument("--limit", type=int)
     p.add_argument("--workers", type=int, default=3)
+    p.add_argument("--suffix", default="", help="결과 파일 이름 접미사 (예: _12q → reports/eval_v4_12q.*)")
     args = p.parse_args()
 
     if args.compare:
@@ -176,7 +177,7 @@ def main() -> int:
     for r in rows:
         status = r.get("error") or f"coverage={r['coverage']} faith={r['faithfulness']} cite={r['citation_rate']}"
         print(f"  {r['id']}: {status}")
-    path = write_version_report(args.version, rows)
+    path = write_version_report(args.version + args.suffix, rows)
     print(path.read_text(encoding="utf-8").split("## 문항별")[0])
     return 0
 
